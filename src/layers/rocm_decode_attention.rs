@@ -21,6 +21,13 @@ use burn_cubecl::tensor::CubeTensor;
 #[cfg(feature = "rocm")]
 use std::any::Any;
 
+#[cfg(feature = "rocm")]
+fn rocm_decode_kernels_enabled() -> bool {
+    std::env::var("NANO_VLLM_ROCM_DECODE_KERNEL")
+        .map(|v| matches!(v.as_str(), "1" | "true" | "TRUE" | "on" | "ON"))
+        .unwrap_or(false)
+}
+
 pub fn single_decode_attention<B: Backend<IntElem = i32> + 'static>(
     q: &BurnTensor<B, 3>,
     k: &BurnTensor<B, 3>,
@@ -74,6 +81,18 @@ pub fn single_decode_attention_blocks<B: Backend<IntElem = i32> + 'static>(
         "decode attention requires non-empty kv"
     );
 
+    if let Some(out) = rocm_single_decode_attention_blocks_impl(
+        q,
+        k_blocks,
+        v_blocks,
+        num_heads,
+        num_kv_heads,
+        head_dim,
+        scale,
+    ) {
+        return Ok(Some(out));
+    }
+
     let native_dtype = <B::FloatElem as Element>::dtype();
     let groups = num_heads / num_kv_heads;
     let qh = q.clone().reshape([num_kv_heads, groups, head_dim]);
@@ -103,10 +122,11 @@ pub fn single_decode_attention_blocks<B: Backend<IntElem = i32> + 'static>(
     }
 
     let attn = if score_parts.len() == 1 {
-        softmax(score_parts.pop().expect("checked"), 2)
+        score_parts.pop().expect("checked")
     } else {
-        softmax(BurnTensor::<B, 3>::cat(score_parts, 2), 2)
+        BurnTensor::<B, 3>::cat(score_parts, 2)
     };
+    let attn = rocm_decode_softmax(&attn).unwrap_or_else(|| softmax(attn, 2));
 
     let mut out: Option<BurnTensor<B, 3>> = None;
     let mut start = 0;
@@ -129,6 +149,57 @@ pub fn single_decode_attention_blocks<B: Backend<IntElem = i32> + 'static>(
     ))
 }
 
+fn rocm_single_decode_attention_blocks_impl<B: Backend<IntElem = i32> + 'static>(
+    q: &BurnTensor<B, 3>,
+    k_blocks: &[BurnTensor<B, 3>],
+    v_blocks: &[BurnTensor<B, 3>],
+    num_heads: usize,
+    num_kv_heads: usize,
+    head_dim: usize,
+    scale: f32,
+) -> Option<BurnTensor<B, 3>> {
+    #[cfg(feature = "rocm")]
+    {
+        if !is_rocm_backend::<B>() || !rocm_decode_kernels_enabled() {
+            return None;
+        }
+
+        let k = if k_blocks.len() == 1 {
+            k_blocks[0].clone()
+        } else {
+            BurnTensor::<B, 3>::cat(k_blocks.to_vec(), 0)
+        };
+        let v = if v_blocks.len() == 1 {
+            v_blocks[0].clone()
+        } else {
+            BurnTensor::<B, 3>::cat(v_blocks.to_vec(), 0)
+        };
+        return Some(single_decode_attention_impl(
+            q,
+            &k,
+            &v,
+            num_heads,
+            num_kv_heads,
+            head_dim,
+            scale,
+        ));
+    }
+
+    #[cfg(not(feature = "rocm"))]
+    {
+        let _ = (
+            q,
+            k_blocks,
+            v_blocks,
+            num_heads,
+            num_kv_heads,
+            head_dim,
+            scale,
+        );
+        None
+    }
+}
+
 fn single_decode_attention_impl<B: Backend<IntElem = i32> + 'static>(
     q: &BurnTensor<B, 3>,
     k: &BurnTensor<B, 3>,
@@ -145,7 +216,7 @@ fn single_decode_attention_impl<B: Backend<IntElem = i32> + 'static>(
     let vh = v.clone().swap_dims(0, 1);
     let attn = rocm_decode_scores(&qh, &kh, scale)
         .unwrap_or_else(|| qh.matmul(kh).mul_scalar(scale).cast(DType::F32));
-    let attn = softmax(attn, 2);
+    let attn = rocm_decode_softmax(&attn).unwrap_or_else(|| softmax(attn, 2));
     let out = rocm_decode_values(&attn, &vh).unwrap_or_else(|| attn.cast(native_dtype).matmul(vh));
     out.reshape([1, num_heads, head_dim])
 }
@@ -157,7 +228,7 @@ fn rocm_decode_scores<B: Backend<IntElem = i32> + 'static>(
 ) -> Option<BurnTensor<B, 3>> {
     #[cfg(feature = "rocm")]
     {
-        if !is_rocm_backend::<B>() {
+        if !is_rocm_backend::<B>() || !rocm_decode_kernels_enabled() {
             return None;
         }
 
@@ -183,7 +254,7 @@ fn rocm_decode_values<B: Backend<IntElem = i32> + 'static>(
 ) -> Option<BurnTensor<B, 3>> {
     #[cfg(feature = "rocm")]
     {
-        if !is_rocm_backend::<B>() {
+        if !is_rocm_backend::<B>() || !rocm_decode_kernels_enabled() {
             return None;
         }
 
@@ -201,6 +272,29 @@ fn rocm_decode_values<B: Backend<IntElem = i32> + 'static>(
     #[cfg(not(feature = "rocm"))]
     {
         let _ = (attn, v_h);
+        None
+    }
+}
+
+fn rocm_decode_softmax<B: Backend<IntElem = i32> + 'static>(
+    attn: &BurnTensor<B, 3>,
+) -> Option<BurnTensor<B, 3>> {
+    #[cfg(feature = "rocm")]
+    {
+        if !is_rocm_backend::<B>() || !rocm_decode_kernels_enabled() {
+            return None;
+        }
+
+        let attn = primitive_to_rocm(attn.clone().cast(DType::F32).into_primitive()).ok()?;
+        let attn = extract_float_primitive(attn).ok()?;
+        let out = softmax_kernel_skeleton_from_primitives(attn).ok()?;
+        let out = primitive_from_rocm::<B>(TensorPrimitive::Float(out)).ok()?;
+        return Some(BurnTensor::<B, 3>::from_primitive(out));
+    }
+
+    #[cfg(not(feature = "rocm"))]
+    {
+        let _ = attn;
         None
     }
 }
@@ -304,6 +398,38 @@ fn value_kernel_skeleton_from_primitives(
 }
 
 #[cfg(feature = "rocm")]
+fn softmax_kernel_skeleton_from_primitives(
+    attn: CubeTensor<cubecl::hip::HipRuntime>,
+) -> Result<CubeTensor<cubecl::hip::HipRuntime>> {
+    let attn = into_contiguous(attn);
+    let attn_shape = attn.shape().as_slice().to_vec();
+    let out = BurnTensor::<RocmBackend, 3>::zeros(
+        [attn_shape[0], attn_shape[1], attn_shape[2]],
+        &attn.device,
+    )
+    .cast(DType::F32);
+    let out = extract_float_primitive(out.into_primitive())?;
+
+    let rows = attn_shape[0] * attn_shape[1];
+    let cube_dim = CubeDim::new(&attn.client, rows);
+    let cube_count = cubecl::calculate_cube_count_elemwise(&attn.client, rows, cube_dim);
+
+    softmax_skeleton_kernel::launch(
+        &attn.client,
+        cube_count,
+        cube_dim,
+        out.required_address_type(),
+        attn.as_array_arg::<f32>(1),
+        out.as_array_arg::<f32>(1),
+        ScalarArg::new(attn_shape[1]),
+        ScalarArg::new(attn_shape[2]),
+    )
+    .map_err(|err| anyhow::anyhow!(err.to_string()))?;
+
+    Ok(out)
+}
+
+#[cfg(feature = "rocm")]
 fn extract_float_primitive(
     primitive: TensorPrimitive<RocmBackend>,
 ) -> Result<CubeTensor<cubecl::hip::HipRuntime>> {
@@ -393,4 +519,35 @@ fn value_skeleton_kernel(
     }
 
     out[ABSOLUTE_POS] = sum;
+}
+
+#[cfg(feature = "rocm")]
+#[cube(launch, address_type = "dynamic")]
+fn softmax_skeleton_kernel(attn: &Array<f32>, out: &mut Array<f32>, groups: usize, ctx_len: usize) {
+    let row = ABSOLUTE_POS;
+    let rows = out.len() / ctx_len;
+    if row >= rows {
+        terminate!();
+    }
+
+    let _group = row % groups;
+    let base = row * ctx_len;
+    let mut max_val = attn[base];
+    for ctx in 1..ctx_len {
+        let val = attn[base + ctx];
+        if val > max_val {
+            max_val = val;
+        }
+    }
+
+    let mut sum = 0.0;
+    for ctx in 0..ctx_len {
+        let ex = f32::exp(attn[base + ctx] - max_val);
+        out[base + ctx] = ex;
+        sum += ex;
+    }
+
+    for ctx in 0..ctx_len {
+        out[base + ctx] /= sum;
+    }
 }
