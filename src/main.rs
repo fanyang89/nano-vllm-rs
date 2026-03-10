@@ -30,6 +30,8 @@ enum Commands {
     Repl(ReplArgs),
     /// Run benchmark compatible with nano-vllm/bench.py
     Bench(BenchArgs),
+    /// Start an OpenAI-compatible API server
+    Serve(ServeArgs),
     /// Build a deterministic Qwen3 weight remap plan from safetensors
     ConvertModel(ConvertModelArgs),
 }
@@ -97,6 +99,25 @@ struct ReplArgs {
     /// Disable random sampling and use greedy decoding (argmax)
     #[arg(long, default_value_t = false)]
     greedy: bool,
+}
+
+#[derive(Parser, Debug)]
+struct ServeArgs {
+    /// Path to model directory (containing safetensors + config.json + tokenizer.json)
+    #[arg(long)]
+    model: String,
+
+    /// Runtime device to use
+    #[arg(long, value_enum)]
+    device: CliDevice,
+
+    /// Host to bind to
+    #[arg(long, default_value = "0.0.0.0")]
+    host: String,
+
+    /// Port to listen on
+    #[arg(long, default_value_t = 8000)]
+    port: u16,
 }
 
 #[derive(Parser, Debug)]
@@ -180,6 +201,7 @@ fn main() -> Result<()> {
         Commands::Run(args) => run_inference(args),
         Commands::Repl(args) => run_repl(args),
         Commands::Bench(args) => run_benchmark(args),
+        Commands::Serve(args) => run_serve(args),
         Commands::ConvertModel(args) => run_convert_model(args),
     }
 }
@@ -498,6 +520,22 @@ fn to_metrics(stats: &GenerationStats, _output_tokens: usize, _wall_time_s: f64)
         prefill_tps,
         decode_tps,
     }
+}
+
+fn run_serve(args: ServeArgs) -> Result<()> {
+    let runtime_device = match args.device {
+        CliDevice::Cpu => RuntimeDevice::Cpu,
+        CliDevice::Cuda => RuntimeDevice::Cuda,
+        CliDevice::Rocm => RuntimeDevice::Rocm,
+    };
+
+    let rt = tokio::runtime::Runtime::new()?;
+    rt.block_on(nano_vllm_rs::server::run_server(
+        &args.model,
+        runtime_device,
+        &args.host,
+        args.port,
+    ))
 }
 
 fn run_convert_model(args: ConvertModelArgs) -> Result<()> {

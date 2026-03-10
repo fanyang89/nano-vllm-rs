@@ -30,3 +30,9 @@ tokenizers = "0.21"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.22", features = ["chrono"] }
 xxhash-rust = { version = "0.8", features = ["xxh64"] }
+async-stream = "0.3"
+axum = { version = "0.8", features = ["json"] }
+tokio = { version = "1", features = ["full"] }
+tokio-stream = "0.1"
+tower-http = { version = "0.6", features = ["cors"] }
+uuid = { version = "1", features = ["v4"] }

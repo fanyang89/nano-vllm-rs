@@ -129,6 +129,34 @@ impl Scheduler {
         self.waiting.push_front(seq_id);
     }
 
+    /// Process generated tokens and return per-sequence info for ALL sequences.
+    /// Returns Vec of (seq_id, token_id, is_finished) for every sequence in the batch.
+    pub fn postprocess_all(
+        &mut self,
+        seq_ids: &[usize],
+        token_ids: &[u32],
+    ) -> Vec<(usize, u32, bool)> {
+        let mut results = Vec::with_capacity(seq_ids.len());
+
+        for (&seq_id, &token_id) in seq_ids.iter().zip(token_ids.iter()) {
+            let seq = self.sequences.get_mut(&seq_id).unwrap();
+            seq.append_token(token_id);
+
+            let should_finish = (!seq.ignore_eos && token_id == self.eos_token_id)
+                || seq.num_completion_tokens() == seq.max_tokens;
+
+            if should_finish {
+                seq.status = SequenceStatus::Finished;
+                self.block_manager.deallocate(seq);
+                self.running.retain(|&id| id != seq_id);
+            }
+
+            results.push((seq_id, token_id, should_finish));
+        }
+
+        results
+    }
+
     /// Process generated tokens: append to sequences, mark finished ones.
     /// Returns list of (seq_id, completion_token_ids) for finished sequences.
     pub fn postprocess(&mut self, seq_ids: &[usize], token_ids: &[u32]) -> Vec<(usize, Vec<u32>)> {
