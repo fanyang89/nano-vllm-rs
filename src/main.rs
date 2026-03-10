@@ -303,7 +303,7 @@ fn run_repl(args: ReplArgs) -> Result<()> {
         CliDevice::Rocm => RuntimeDevice::Rocm,
     };
     let model_config = ModelConfig::from_dir(Path::new(&args.model))?;
-    let chat_format = ChatFormat::from_model_config(&model_config);
+    let chat_format = ChatFormat::from_model_dir(Path::new(&args.model), &model_config)?;
     let mut session = ReplSession::new(chat_format, args.system.clone());
     let sampling_params =
         SamplingParams::new(args.temperature, args.max_tokens, false, !args.greedy);

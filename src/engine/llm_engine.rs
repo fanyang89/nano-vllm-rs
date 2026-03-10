@@ -401,7 +401,7 @@ impl<B: Backend<IntElem = i32> + BackendMemoryKind> LLMEngineImpl<B> {
             }
         }
 
-        let chat_format = ChatFormat::from_model_config(&model_config);
+        let chat_format = ChatFormat::from_model_dir(&model_path, &model_config)?;
         let block_size = engine_config.kvcache_block_size;
         let scheduler = Scheduler::new(&engine_config);
 
