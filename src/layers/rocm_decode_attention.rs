@@ -284,7 +284,8 @@ fn rocm_decode_scores<B: Backend<IntElem = i32> + 'static>(
         )
         .ok()?;
         let out = primitive_from_rocm::<B>(TensorPrimitive::Float(out)).ok()?;
-        let out = BurnTensor::<B, 3>::from_primitive(out);
+        let out =
+            BurnTensor::<B, 1>::from_primitive(out).reshape([q_dims[0], q_dims[1], k_dims[2]]);
         debug_compare_score(q, k_t, scale, &out);
         return Some(out);
     }
@@ -391,9 +392,10 @@ pub fn score_kernel_skeleton(
         q, k_t, q_shape[0], q_shape[1], k_shape[2], q_shape[2], scale,
     )?;
 
-    Ok(BurnTensor::<RocmBackend, 3>::from_primitive(
-        TensorPrimitive::Float(out),
-    ))
+    Ok(
+        BurnTensor::<RocmBackend, 1>::from_primitive(TensorPrimitive::Float(out))
+            .reshape([q_shape[0], q_shape[1], k_shape[2]]),
+    )
 }
 
 #[cfg(feature = "rocm")]
@@ -409,10 +411,10 @@ fn score_kernel_skeleton_from_primitives(
     let q = into_contiguous(q);
     let k_t = into_contiguous(k_t);
     let out_shape = [kv_heads, groups, ctx_len];
-    let out = BurnTensor::<RocmBackend, 3>::zeros(out_shape, &q.device).cast(DType::F32);
+    let num_elems = out_shape.iter().product::<usize>();
+    let out = BurnTensor::<RocmBackend, 1>::zeros([num_elems], &q.device).cast(DType::F32);
     let out = extract_float_primitive(out.into_primitive())?;
 
-    let num_elems = out_shape.iter().product::<usize>();
     let cube_dim = CubeDim::new_3d(256, 1, 1);
     let cube_count = CubeCount::new_3d((num_elems as u32).div_ceil(cube_dim.x), 1, 1);
 
