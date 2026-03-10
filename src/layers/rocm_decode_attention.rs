@@ -22,10 +22,35 @@ use burn_cubecl::tensor::CubeTensor;
 use std::any::Any;
 
 #[cfg(feature = "rocm")]
-fn rocm_decode_kernels_enabled() -> bool {
-    std::env::var("NANO_VLLM_ROCM_DECODE_KERNEL")
+fn env_flag(name: &str) -> Option<bool> {
+    std::env::var(name)
         .map(|v| matches!(v.as_str(), "1" | "true" | "TRUE" | "on" | "ON"))
-        .unwrap_or(false)
+        .ok()
+}
+
+#[cfg(feature = "rocm")]
+fn rocm_decode_kernels_enabled() -> bool {
+    env_flag("NANO_VLLM_ROCM_DECODE_KERNEL").unwrap_or(false)
+}
+
+#[cfg(feature = "rocm")]
+fn rocm_decode_score_enabled() -> bool {
+    env_flag("NANO_VLLM_ROCM_DECODE_SCORE_KERNEL").unwrap_or_else(rocm_decode_kernels_enabled)
+}
+
+#[cfg(feature = "rocm")]
+fn rocm_decode_softmax_enabled() -> bool {
+    env_flag("NANO_VLLM_ROCM_DECODE_SOFTMAX_KERNEL").unwrap_or_else(rocm_decode_kernels_enabled)
+}
+
+#[cfg(feature = "rocm")]
+fn rocm_decode_value_enabled() -> bool {
+    env_flag("NANO_VLLM_ROCM_DECODE_VALUE_KERNEL").unwrap_or_else(rocm_decode_kernels_enabled)
+}
+
+#[cfg(feature = "rocm")]
+fn rocm_decode_block_merge_enabled() -> bool {
+    env_flag("NANO_VLLM_ROCM_DECODE_BLOCK_MERGE").unwrap_or_else(rocm_decode_kernels_enabled)
 }
 
 pub fn single_decode_attention<B: Backend<IntElem = i32> + 'static>(
@@ -160,7 +185,7 @@ fn rocm_single_decode_attention_blocks_impl<B: Backend<IntElem = i32> + 'static>
 ) -> Option<BurnTensor<B, 3>> {
     #[cfg(feature = "rocm")]
     {
-        if !is_rocm_backend::<B>() || !rocm_decode_kernels_enabled() {
+        if !is_rocm_backend::<B>() || !rocm_decode_block_merge_enabled() {
             return None;
         }
 
@@ -228,7 +253,7 @@ fn rocm_decode_scores<B: Backend<IntElem = i32> + 'static>(
 ) -> Option<BurnTensor<B, 3>> {
     #[cfg(feature = "rocm")]
     {
-        if !is_rocm_backend::<B>() || !rocm_decode_kernels_enabled() {
+        if !is_rocm_backend::<B>() || !rocm_decode_score_enabled() {
             return None;
         }
 
@@ -254,7 +279,7 @@ fn rocm_decode_values<B: Backend<IntElem = i32> + 'static>(
 ) -> Option<BurnTensor<B, 3>> {
     #[cfg(feature = "rocm")]
     {
-        if !is_rocm_backend::<B>() || !rocm_decode_kernels_enabled() {
+        if !is_rocm_backend::<B>() || !rocm_decode_value_enabled() {
             return None;
         }
 
@@ -281,7 +306,7 @@ fn rocm_decode_softmax<B: Backend<IntElem = i32> + 'static>(
 ) -> Option<BurnTensor<B, 3>> {
     #[cfg(feature = "rocm")]
     {
-        if !is_rocm_backend::<B>() || !rocm_decode_kernels_enabled() {
+        if !is_rocm_backend::<B>() || !rocm_decode_softmax_enabled() {
             return None;
         }
 
