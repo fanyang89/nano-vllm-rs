@@ -1,6 +1,10 @@
+use std::sync::Arc;
+
 use anyhow::{Context, Result, anyhow, ensure};
 use burn::tensor::activation::silu;
 use burn::tensor::{DType, Element, Tensor, TensorData, backend::Backend};
+use candle_core::Module;
+use candle_core::quantized::{QMatMul, QTensor};
 use safetensors::{Dtype, SafeTensors, tensor::TensorView};
 
 pub(crate) struct TensorBuffer {
@@ -10,6 +14,10 @@ pub(crate) struct TensorBuffer {
 
 pub(crate) trait WeightRepo: Send + Sync {
     fn tensor_data(&self, key: &str) -> Result<TensorBuffer>;
+
+    fn quantized_tensor(&self, _key: &str) -> Result<Option<Arc<QTensor>>> {
+        Ok(None)
+    }
 }
 
 pub(crate) fn linear_2d<B: Backend>(x: &Tensor<B, 2>, w_out_in: &Tensor<B, 2>) -> Tensor<B, 2> {
@@ -17,6 +25,108 @@ pub(crate) fn linear_2d<B: Backend>(x: &Tensor<B, 2>, w_out_in: &Tensor<B, 2>) -
         .cast(DType::F32)
         .matmul(w_out_in.clone().cast(DType::F32).transpose())
         .cast(native_float_dtype::<B>())
+}
+
+pub(crate) enum LinearWeight<B: Backend> {
+    Dense(Tensor<B, 2>),
+    #[cfg(feature = "cpu")]
+    CpuQuantized(CpuQuantizedLinear),
+}
+
+#[cfg(feature = "cpu")]
+pub(crate) struct CpuQuantizedLinear {
+    qmatmul: QMatMul,
+    out_features: usize,
+}
+
+#[cfg(feature = "cpu")]
+impl CpuQuantizedLinear {
+    pub(crate) fn from_qtensor(qtensor: Arc<QTensor>) -> Result<Self> {
+        let dims = qtensor.shape().dims().to_vec();
+        ensure!(
+            dims.len() == 2,
+            "expected rank-2 quantized tensor, got {dims:?}"
+        );
+        Ok(Self {
+            qmatmul: QMatMul::from_arc(qtensor)?,
+            out_features: dims[0],
+        })
+    }
+}
+
+pub(crate) fn linear_2d_with_weight<B: Backend + 'static>(
+    x: &Tensor<B, 2>,
+    weight: &LinearWeight<B>,
+) -> Result<Tensor<B, 2>> {
+    match weight {
+        LinearWeight::Dense(weight) => Ok(linear_2d(x, weight)),
+        #[cfg(feature = "cpu")]
+        LinearWeight::CpuQuantized(weight) => cpu_quantized_linear_2d::<B>(x, weight),
+    }
+}
+
+pub(crate) fn linear_weight_from_repo<B: Backend + 'static>(
+    repo: &dyn WeightRepo,
+    key: &str,
+    device: &B::Device,
+) -> Result<LinearWeight<B>> {
+    #[cfg(feature = "cpu")]
+    if is_cpu_backend::<B>() {
+        if let Some(qtensor) = repo.quantized_tensor(key)? {
+            return Ok(LinearWeight::CpuQuantized(
+                CpuQuantizedLinear::from_qtensor(qtensor)?,
+            ));
+        }
+    }
+
+    Ok(LinearWeight::Dense(tensor2_from_repo::<B>(
+        repo, key, device,
+    )?))
+}
+
+#[cfg(feature = "cpu")]
+fn cpu_quantized_linear_2d<B: Backend + 'static>(
+    x: &Tensor<B, 2>,
+    weight: &CpuQuantizedLinear,
+) -> Result<Tensor<B, 2>> {
+    ensure!(
+        is_cpu_backend::<B>(),
+        "quantized GGUF linear path only supports the CPU backend"
+    );
+
+    let dims = x.shape().as_slice().to_vec();
+    ensure!(dims.len() == 2, "expected rank-2 activations");
+    let rows = dims[0];
+    let cols = dims[1];
+
+    let input = x
+        .clone()
+        .cast(DType::F32)
+        .to_data()
+        .to_vec::<f32>()
+        .context("failed to read CPU activations for quantized matmul")?;
+    let candle_x = candle_core::Tensor::from_vec(input, (rows, cols), &candle_core::Device::Cpu)
+        .context("failed to convert activations into candle tensor")?;
+    let output = weight
+        .qmatmul
+        .forward(&candle_x)
+        .context("quantized GGUF matmul failed")?
+        .to_dtype(candle_core::DType::F32)?
+        .flatten_all()?
+        .to_vec1::<f32>()
+        .context("failed to read quantized matmul output")?;
+    let device = x.device();
+    tensor2_from_f32_data::<B>(output, [rows, weight.out_features], &device)
+}
+
+#[cfg(feature = "cpu")]
+pub(crate) fn is_cpu_backend<B: Backend + 'static>() -> bool {
+    std::any::TypeId::of::<B>() == std::any::TypeId::of::<crate::backend::CpuBackend>()
+}
+
+#[cfg(not(feature = "cpu"))]
+pub(crate) fn is_cpu_backend<B: Backend + 'static>() -> bool {
+    false
 }
 
 pub(crate) fn native_float_dtype<B: Backend>() -> DType {

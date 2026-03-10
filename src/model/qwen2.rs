@@ -1,5 +1,5 @@
 use anyhow::{Result, ensure};
-use burn::tensor::{DType, Int, Tensor, TensorData, backend::Backend};
+use burn::tensor::{Int, Tensor, TensorData, backend::Backend};
 
 use crate::config::ModelConfig;
 use crate::engine::kv_cache::KvCache;
@@ -9,13 +9,30 @@ use crate::model::common::*;
 use crate::utils::context::AttentionContext;
 use crate::utils::profiler::{self, Scope};
 
+enum QkvProjWeights<B: Backend> {
+    Dense(Tensor<B, 2>),
+    Split {
+        q_proj_w: LinearWeight<B>,
+        k_proj_w: LinearWeight<B>,
+        v_proj_w: LinearWeight<B>,
+    },
+}
+
+enum GateUpProjWeights<B: Backend> {
+    Dense(Tensor<B, 2>),
+    Split {
+        gate_proj_w: LinearWeight<B>,
+        up_proj_w: LinearWeight<B>,
+    },
+}
+
 struct LayerWeights<B: Backend> {
-    qkv_proj_w: Tensor<B, 2>,
+    qkv_proj_w: QkvProjWeights<B>,
     qkv_proj_bias: Tensor<B, 1>,
-    o_proj_w: Tensor<B, 2>,
+    o_proj_w: LinearWeight<B>,
     o_proj_bias: Option<Tensor<B, 1>>,
-    gate_up_w: Tensor<B, 2>,
-    down_proj_w: Tensor<B, 2>,
+    gate_up_w: GateUpProjWeights<B>,
+    down_proj_w: LinearWeight<B>,
     input_ln_w: Tensor<B, 1>,
     post_ln_w: Tensor<B, 1>,
     attn: Attention,
@@ -31,11 +48,11 @@ pub struct Qwen2ForCausalLM<B: Backend> {
     embed_tokens: Tensor<B, 2>,
     layers: Vec<LayerWeights<B>>,
     norm_w: Tensor<B, 1>,
-    lm_head_weight_t: Tensor<B, 2>,
+    lm_head_weight: LinearWeight<B>,
     rms_norm_eps: f64,
 }
 
-impl<B: Backend<IntElem = i32>> Qwen2ForCausalLM<B> {
+impl<B: Backend<IntElem = i32> + 'static> Qwen2ForCausalLM<B> {
     pub(crate) fn new(
         config: &ModelConfig,
         repo: &dyn WeightRepo,
@@ -52,16 +69,42 @@ impl<B: Backend<IntElem = i32>> Qwen2ForCausalLM<B> {
         for i in 0..config.num_hidden_layers {
             let base = format!("model.layers.{i}");
 
-            let qkv_proj_w = cat_tensor2_from_repo::<B>(
-                repo,
-                &[
-                    format!("{base}.self_attn.q_proj.weight"),
-                    format!("{base}.self_attn.k_proj.weight"),
-                    format!("{base}.self_attn.v_proj.weight"),
-                ],
-                [q_size + kv_size + kv_size, config.hidden_size],
-                device,
-            )?;
+            let q_proj_key = format!("{base}.self_attn.q_proj.weight");
+            let k_proj_key = format!("{base}.self_attn.k_proj.weight");
+            let v_proj_key = format!("{base}.self_attn.v_proj.weight");
+            let qkv_proj_w = if cfg!(feature = "cpu") && is_cpu_backend::<B>() {
+                match (
+                    repo.quantized_tensor(&q_proj_key)?,
+                    repo.quantized_tensor(&k_proj_key)?,
+                    repo.quantized_tensor(&v_proj_key)?,
+                ) {
+                    #[cfg(feature = "cpu")]
+                    (Some(q_proj_w), Some(k_proj_w), Some(v_proj_w)) => QkvProjWeights::Split {
+                        q_proj_w: LinearWeight::CpuQuantized(CpuQuantizedLinear::from_qtensor(
+                            q_proj_w,
+                        )?),
+                        k_proj_w: LinearWeight::CpuQuantized(CpuQuantizedLinear::from_qtensor(
+                            k_proj_w,
+                        )?),
+                        v_proj_w: LinearWeight::CpuQuantized(CpuQuantizedLinear::from_qtensor(
+                            v_proj_w,
+                        )?),
+                    },
+                    _ => QkvProjWeights::Dense(cat_tensor2_from_repo::<B>(
+                        repo,
+                        &[q_proj_key.clone(), k_proj_key.clone(), v_proj_key.clone()],
+                        [q_size + kv_size + kv_size, config.hidden_size],
+                        device,
+                    )?),
+                }
+            } else {
+                QkvProjWeights::Dense(cat_tensor2_from_repo::<B>(
+                    repo,
+                    &[q_proj_key.clone(), k_proj_key.clone(), v_proj_key.clone()],
+                    [q_size + kv_size + kv_size, config.hidden_size],
+                    device,
+                )?)
+            };
 
             let qkv_proj_bias = cat_tensor1_from_repo::<B>(
                 repo,
@@ -74,20 +117,42 @@ impl<B: Backend<IntElem = i32>> Qwen2ForCausalLM<B> {
                 device,
             )?;
 
-            let gate_up_w = cat_tensor2_from_repo::<B>(
-                repo,
-                &[
-                    format!("{base}.mlp.gate_proj.weight"),
-                    format!("{base}.mlp.up_proj.weight"),
-                ],
-                [config.intermediate_size * 2, config.hidden_size],
-                device,
-            )?;
+            let gate_proj_key = format!("{base}.mlp.gate_proj.weight");
+            let up_proj_key = format!("{base}.mlp.up_proj.weight");
+            let gate_up_w = if cfg!(feature = "cpu") && is_cpu_backend::<B>() {
+                match (
+                    repo.quantized_tensor(&gate_proj_key)?,
+                    repo.quantized_tensor(&up_proj_key)?,
+                ) {
+                    #[cfg(feature = "cpu")]
+                    (Some(gate_proj_w), Some(up_proj_w)) => GateUpProjWeights::Split {
+                        gate_proj_w: LinearWeight::CpuQuantized(CpuQuantizedLinear::from_qtensor(
+                            gate_proj_w,
+                        )?),
+                        up_proj_w: LinearWeight::CpuQuantized(CpuQuantizedLinear::from_qtensor(
+                            up_proj_w,
+                        )?),
+                    },
+                    _ => GateUpProjWeights::Dense(cat_tensor2_from_repo::<B>(
+                        repo,
+                        &[gate_proj_key.clone(), up_proj_key.clone()],
+                        [config.intermediate_size * 2, config.hidden_size],
+                        device,
+                    )?),
+                }
+            } else {
+                GateUpProjWeights::Dense(cat_tensor2_from_repo::<B>(
+                    repo,
+                    &[gate_proj_key.clone(), up_proj_key.clone()],
+                    [config.intermediate_size * 2, config.hidden_size],
+                    device,
+                )?)
+            };
 
             layers.push(LayerWeights {
                 qkv_proj_w,
                 qkv_proj_bias,
-                o_proj_w: tensor2_from_repo::<B>(
+                o_proj_w: linear_weight_from_repo::<B>(
                     repo,
                     &format!("{base}.self_attn.o_proj.weight"),
                     device,
@@ -99,7 +164,7 @@ impl<B: Backend<IntElem = i32>> Qwen2ForCausalLM<B> {
                 )
                 .ok(),
                 gate_up_w,
-                down_proj_w: tensor2_from_repo::<B>(
+                down_proj_w: linear_weight_from_repo::<B>(
                     repo,
                     &format!("{base}.mlp.down_proj.weight"),
                     device,
@@ -133,17 +198,17 @@ impl<B: Backend<IntElem = i32>> Qwen2ForCausalLM<B> {
             });
         }
 
-        let lm_head_weight_t = if config.tie_word_embeddings {
-            tensor2_transposed_from_repo::<B>(repo, "model.embed_tokens.weight", device)?
+        let lm_head_weight = if config.tie_word_embeddings {
+            linear_weight_from_repo::<B>(repo, "model.embed_tokens.weight", device)?
         } else {
-            tensor2_transposed_from_repo::<B>(repo, "lm_head.weight", device)?
+            linear_weight_from_repo::<B>(repo, "lm_head.weight", device)?
         };
 
         Ok(Self {
             embed_tokens,
             layers,
             norm_w,
-            lm_head_weight_t,
+            lm_head_weight,
             rms_norm_eps: config.rms_norm_eps,
         })
     }
@@ -175,7 +240,21 @@ impl<B: Backend<IntElem = i32>> Qwen2ForCausalLM<B> {
             };
 
             let _scope = Scope::new("layer_qkv_proj");
-            let qkv = linear_2d(&normed, &layer.qkv_proj_w);
+            let qkv = match &layer.qkv_proj_w {
+                QkvProjWeights::Dense(weight) => linear_2d(&normed, weight),
+                QkvProjWeights::Split {
+                    q_proj_w,
+                    k_proj_w,
+                    v_proj_w,
+                } => Tensor::cat(
+                    vec![
+                        linear_2d_with_weight(&normed, q_proj_w)?,
+                        linear_2d_with_weight(&normed, k_proj_w)?,
+                        linear_2d_with_weight(&normed, v_proj_w)?,
+                    ],
+                    1,
+                ),
+            };
             // Add QKV bias
             let qkv = qkv + layer.qkv_proj_bias.clone().unsqueeze_dim::<2>(0);
             profiler::sync_backend::<B>(&qkv.device())?;
@@ -202,7 +281,7 @@ impl<B: Backend<IntElem = i32>> Qwen2ForCausalLM<B> {
             let n = o.shape().as_slice()[0];
             let o = o.reshape([n, layer.num_heads * layer.head_dim]);
             let _scope = Scope::new("layer_o_proj");
-            let mut attn_out = linear_2d(&o, &layer.o_proj_w);
+            let mut attn_out = linear_2d_with_weight(&o, &layer.o_proj_w)?;
             if let Some(bias) = &layer.o_proj_bias {
                 attn_out = attn_out + bias.clone().unsqueeze_dim::<2>(0);
             }
@@ -212,9 +291,21 @@ impl<B: Backend<IntElem = i32>> Qwen2ForCausalLM<B> {
             let x = attn_out + new_residual.clone();
             let normed = rms_norm_2d(&x, &layer.post_ln_w, self.rms_norm_eps)?;
             let _scope = Scope::new("layer_mlp");
-            let gate_up = linear_2d(&normed, &layer.gate_up_w);
+            let gate_up = match &layer.gate_up_w {
+                GateUpProjWeights::Dense(weight) => linear_2d(&normed, weight),
+                GateUpProjWeights::Split {
+                    gate_proj_w,
+                    up_proj_w,
+                } => Tensor::cat(
+                    vec![
+                        linear_2d_with_weight(&normed, gate_proj_w)?,
+                        linear_2d_with_weight(&normed, up_proj_w)?,
+                    ],
+                    1,
+                ),
+            };
             let mlp_act = silu_and_mul_2d(&gate_up)?;
-            let mlp_out = linear_2d(&mlp_act, &layer.down_proj_w);
+            let mlp_out = linear_2d_with_weight(&mlp_act, &layer.down_proj_w)?;
             profiler::sync_backend::<B>(&mlp_out.device())?;
             drop(_scope);
 
@@ -253,10 +344,7 @@ impl<B: Backend<IntElem = i32>> Qwen2ForCausalLM<B> {
             hidden_states.clone()
         };
 
-        Ok(hidden
-            .cast(DType::F32)
-            .matmul(self.lm_head_weight_t.clone().cast(DType::F32))
-            .cast(native_float_dtype::<B>()))
+        linear_2d_with_weight(&hidden, &self.lm_head_weight)
     }
 
     pub fn num_layers(&self) -> usize {

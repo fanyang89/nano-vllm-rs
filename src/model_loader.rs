@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use candle_core::quantized::gguf_file::{Content as GgufContent, Value as GgufValue};
+use candle_core::quantized::QTensor;
 use candle_core::Device as CandleDevice;
 use serde_json::json;
 use tokenizers::Tokenizer;
@@ -427,6 +428,18 @@ impl WeightRepo for GgufRepo {
         let shape = tensor.dims().to_vec();
         let data = tensor.flatten_all()?.to_vec1::<f32>()?;
         Ok(TensorBuffer { shape, data })
+    }
+
+    fn quantized_tensor(&self, key: &str) -> Result<Option<std::sync::Arc<QTensor>>> {
+        let mapped_key = Self::map_tensor_key(key);
+        let file = File::open(&self.path)
+            .with_context(|| format!("failed to reopen gguf file {}", self.path.display()))?;
+        let mut reader = BufReader::new(file);
+        let qtensor = self
+            .content
+            .tensor(&mut reader, &mapped_key, &CandleDevice::Cpu)
+            .with_context(|| format!("failed to read GGUF tensor {mapped_key}"))?;
+        Ok(Some(std::sync::Arc::new(qtensor)))
     }
 }
 
