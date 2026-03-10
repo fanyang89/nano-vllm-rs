@@ -1,4 +1,6 @@
 use burn::tensor::backend::Backend;
+#[cfg(feature = "rocm")]
+use std::any::TypeId;
 
 #[cfg(feature = "cpu")]
 pub type CpuBackend = burn_ndarray::NdArray<f32, i32, i8>;
@@ -30,4 +32,14 @@ impl BackendMemoryKind for CudaBackend {
 #[cfg(feature = "rocm")]
 impl BackendMemoryKind for RocmBackend {
     const IS_CUDA: bool = false;
+}
+
+#[cfg(feature = "rocm")]
+pub fn is_rocm_backend<B: Backend + 'static>() -> bool {
+    TypeId::of::<B>() == TypeId::of::<RocmBackend>()
+}
+
+#[cfg(not(feature = "rocm"))]
+pub fn is_rocm_backend<B: Backend + 'static>() -> bool {
+    false
 }
