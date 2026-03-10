@@ -1,10 +1,12 @@
 use anyhow::{Result, ensure};
 use burn::tensor::{DType, Element, Int, Tensor, TensorData, backend::Backend};
 
+#[derive(Clone)]
 pub struct RotaryEmbedding<B: Backend> {
     head_dim: usize,
     max_position_embeddings: usize,
-    inv_freq: Tensor<B, 1>,
+    cos_cached: Tensor<B, 2>,
+    sin_cached: Tensor<B, 2>,
 }
 
 impl<B: Backend> RotaryEmbedding<B> {
@@ -22,10 +24,29 @@ impl<B: Backend> RotaryEmbedding<B> {
                 (1.0 / denom) as f32
             })
             .collect();
+        let mut cos_cached = Vec::with_capacity(max_position_embeddings * half);
+        let mut sin_cached = Vec::with_capacity(max_position_embeddings * half);
+        for pos in 0..max_position_embeddings {
+            let pos = pos as f32;
+            for &freq in &inv_freq {
+                let angle = pos * freq;
+                cos_cached.push(angle.cos());
+                sin_cached.push(angle.sin());
+            }
+        }
         Ok(Self {
             head_dim,
             max_position_embeddings,
-            inv_freq: Tensor::<B, 1>::from_data(TensorData::new(inv_freq, [half]), device),
+            cos_cached: Tensor::<B, 2>::from_data_dtype(
+                TensorData::new(cos_cached, [max_position_embeddings, half]),
+                device,
+                DType::F32,
+            ),
+            sin_cached: Tensor::<B, 2>::from_data_dtype(
+                TensorData::new(sin_cached, [max_position_embeddings, half]),
+                device,
+                DType::F32,
+            ),
         })
     }
 
@@ -52,16 +73,19 @@ impl<B: Backend> RotaryEmbedding<B> {
         let half = hd / 2;
         let native_dtype = <B::FloatElem as Element>::dtype();
 
-        let pos = positions
+        let positions = positions
             .clone()
-            .clamp(0, self.max_position_embeddings.saturating_sub(1) as i32)
-            .float()
-            .cast(DType::F32)
-            .reshape([n, 1]);
-        let inv_freq = self.inv_freq.clone().cast(DType::F32);
-        let angles = pos.matmul(inv_freq.unsqueeze_dim::<2>(0));
-        let cos = angles.clone().cos().unsqueeze_dim::<3>(1); // [n,1,half]
-        let sin = angles.sin().unsqueeze_dim::<3>(1); // [n,1,half]
+            .clamp(0, self.max_position_embeddings.saturating_sub(1) as i32);
+        let cos = self
+            .cos_cached
+            .clone()
+            .select(0, positions.clone())
+            .reshape([n, 1, half]);
+        let sin = self
+            .sin_cached
+            .clone()
+            .select(0, positions)
+            .reshape([n, 1, half]);
 
         let q = q.clone().cast(DType::F32);
         let k = k.clone().cast(DType::F32);

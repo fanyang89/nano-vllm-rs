@@ -64,6 +64,12 @@ impl<B: Backend<IntElem = i32> + 'static> Qwen2ForCausalLM<B> {
         let head_dim = config.head_dim();
         let q_size = config.num_attention_heads * head_dim;
         let kv_size = config.num_key_value_heads * head_dim;
+        let rotary = RotaryEmbedding::new(
+            head_dim,
+            config.max_position_embeddings,
+            config.rope_theta,
+            device,
+        )?;
 
         let mut layers = Vec::with_capacity(config.num_hidden_layers);
         for i in 0..config.num_hidden_layers {
@@ -184,12 +190,7 @@ impl<B: Backend<IntElem = i32> + 'static> Qwen2ForCausalLM<B> {
                     config.num_key_value_heads,
                     head_dim,
                 ),
-                rotary: RotaryEmbedding::new(
-                    head_dim,
-                    config.max_position_embeddings,
-                    config.rope_theta,
-                    device,
-                )?,
+                rotary: rotary.clone(),
                 num_heads: config.num_attention_heads,
                 num_kv_heads: config.num_key_value_heads,
                 head_dim,

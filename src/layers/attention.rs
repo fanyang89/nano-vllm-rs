@@ -151,7 +151,10 @@ impl Attention {
             let (k_i, v_i) = kv_cache.gather(ctx.seq_ids[0], &kv_slot_indices[0], ctx_len)?;
             profiler::sync_backend::<B>(kv_cache.device())?;
             drop(_scope);
-            return self.scaled_dot_product_attention(q, &k_i, &v_i, false);
+            let _scope = Scope::new("decode_sdpa");
+            let out = self.single_decode_attention(q, &k_i, &v_i)?;
+            profiler::sync_backend::<B>(&out.device())?;
+            return Ok(out);
         }
 
         let max_ctx_len = context_lens.iter().copied().max().unwrap_or(0) as usize;
@@ -187,6 +190,40 @@ impl Attention {
         profiler::sync_backend::<B>(kv_cache.device())?;
         drop(_scope);
         self.batched_decode_attention(q, &k, &v, context_lens)
+    }
+
+    fn single_decode_attention<B: Backend<IntElem = i32>>(
+        &self,
+        q: &Tensor<B, 3>,
+        k: &Tensor<B, 3>,
+        v: &Tensor<B, 3>,
+    ) -> Result<Tensor<B, 3>> {
+        let groups = self.num_heads / self.num_kv_heads;
+        let native_dtype = <B::FloatElem as Element>::dtype();
+
+        let qg = q
+            .clone()
+            .reshape([1, self.num_kv_heads, groups, self.head_dim])
+            .unsqueeze_dim::<5>(3);
+        let kg = k
+            .clone()
+            .swap_dims(0, 1)
+            .unsqueeze_dim::<4>(0)
+            .unsqueeze_dim::<5>(2);
+        let vg = v
+            .clone()
+            .swap_dims(0, 1)
+            .unsqueeze_dim::<4>(0)
+            .unsqueeze_dim::<5>(2);
+
+        let attn = (qg * kg)
+            .sum_dim(4)
+            .squeeze_dim::<4>(4)
+            .mul_scalar(self.scale)
+            .cast(DType::F32);
+        let attn = softmax(attn, 3).cast(native_dtype).unsqueeze_dim::<5>(4);
+        let out = (attn * vg).sum_dim(3).squeeze_dim::<4>(3);
+        Ok(out.reshape([1, self.num_heads, self.head_dim]))
     }
 
     fn batched_decode_attention<B: Backend<IntElem = i32>>(
