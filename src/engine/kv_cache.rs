@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
-use anyhow::{Result, ensure};
-use burn::tensor::{IndexingUpdateOp, Int, Tensor, backend::Backend};
+use anyhow::{ensure, Result};
+use burn::tensor::{backend::Backend, IndexingUpdateOp, Int, Tensor};
 
 #[derive(Debug)]
 struct TailState<B: Backend> {
@@ -266,6 +266,107 @@ impl<B: Backend<IntElem = i32>> KvCache<B> {
             self.k.clone().select(0, slot_indices.clone()),
             self.v.clone().select(0, slot_indices.clone()),
         ))
+    }
+
+    pub fn gather_from_blocks(
+        &self,
+        seq_id: usize,
+        block_table: &[usize],
+        seq_len: usize,
+    ) -> Result<(Tensor<B, 3>, Tensor<B, 3>)> {
+        let (mut k_parts, mut v_parts) = self.gather_block_tensors(seq_id, block_table, seq_len)?;
+        debug_assert!(!k_parts.is_empty());
+        debug_assert!(!v_parts.is_empty());
+
+        let k = if k_parts.len() == 1 {
+            k_parts.pop().expect("checked")
+        } else {
+            Tensor::<B, 3>::cat(k_parts, 0)
+        };
+        let v = if v_parts.len() == 1 {
+            v_parts.pop().expect("checked")
+        } else {
+            Tensor::<B, 3>::cat(v_parts, 0)
+        };
+        Ok((k, v))
+    }
+
+    pub fn gather_block_tensors(
+        &self,
+        seq_id: usize,
+        block_table: &[usize],
+        seq_len: usize,
+    ) -> Result<(Vec<Tensor<B, 3>>, Vec<Tensor<B, 3>>)> {
+        if seq_len == 0 {
+            return Ok((Vec::new(), Vec::new()));
+        }
+
+        let full_blocks = seq_len / self.block_size;
+        let tail_len = seq_len % self.block_size;
+        let mut k_parts = Vec::with_capacity(full_blocks + usize::from(tail_len > 0));
+        let mut v_parts = Vec::with_capacity(full_blocks + usize::from(tail_len > 0));
+
+        for &block_id in block_table.iter().take(full_blocks) {
+            let start = block_id * self.block_size;
+            let end = start + self.block_size;
+            k_parts.push(self.k.clone().slice([
+                start..end,
+                0..self.num_kv_heads,
+                0..self.head_dim,
+            ]));
+            v_parts.push(self.v.clone().slice([
+                start..end,
+                0..self.num_kv_heads,
+                0..self.head_dim,
+            ]));
+        }
+
+        if tail_len > 0 {
+            let block_id = block_table[full_blocks];
+            if let Some(tail) = self.tails.get(&seq_id) {
+                if tail.block_id == block_id {
+                    debug_assert_eq!(tail.len, tail_len);
+                    k_parts.push(tail.k.clone().slice([
+                        0..tail_len,
+                        0..self.num_kv_heads,
+                        0..self.head_dim,
+                    ]));
+                    v_parts.push(tail.v.clone().slice([
+                        0..tail_len,
+                        0..self.num_kv_heads,
+                        0..self.head_dim,
+                    ]));
+                } else {
+                    let start = block_id * self.block_size;
+                    let end = start + tail_len;
+                    k_parts.push(self.k.clone().slice([
+                        start..end,
+                        0..self.num_kv_heads,
+                        0..self.head_dim,
+                    ]));
+                    v_parts.push(self.v.clone().slice([
+                        start..end,
+                        0..self.num_kv_heads,
+                        0..self.head_dim,
+                    ]));
+                }
+            } else {
+                let start = block_id * self.block_size;
+                let end = start + tail_len;
+                k_parts.push(self.k.clone().slice([
+                    start..end,
+                    0..self.num_kv_heads,
+                    0..self.head_dim,
+                ]));
+                v_parts.push(self.v.clone().slice([
+                    start..end,
+                    0..self.num_kv_heads,
+                    0..self.head_dim,
+                ]));
+            }
+        }
+
+        Ok((k_parts, v_parts))
     }
 
     pub fn gather_padded_batch(
