@@ -2,6 +2,7 @@ pub mod backend;
 pub mod chat;
 pub mod config;
 pub mod gguf;
+mod model_loader;
 pub mod sampling_params;
 
 pub mod engine;

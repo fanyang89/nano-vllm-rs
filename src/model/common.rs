@@ -3,6 +3,15 @@ use burn::tensor::activation::silu;
 use burn::tensor::{DType, Element, Tensor, TensorData, backend::Backend};
 use safetensors::{Dtype, SafeTensors, tensor::TensorView};
 
+pub(crate) struct TensorBuffer {
+    pub shape: Vec<usize>,
+    pub data: Vec<f32>,
+}
+
+pub(crate) trait WeightRepo: Send + Sync {
+    fn tensor_data(&self, key: &str) -> Result<TensorBuffer>;
+}
+
 pub(crate) fn linear_2d<B: Backend>(x: &Tensor<B, 2>, w_out_in: &Tensor<B, 2>) -> Tensor<B, 2> {
     x.clone()
         .cast(DType::F32)
@@ -104,6 +113,101 @@ pub(crate) fn split_qkv<B: Backend>(
     ))
 }
 
+pub(crate) fn tensor1_from_repo<B: Backend>(
+    repo: &dyn WeightRepo,
+    key: &str,
+    device: &B::Device,
+) -> Result<Tensor<B, 1>> {
+    let buffer = repo.tensor_data(key)?;
+    ensure!(
+        buffer.shape.len() == 1,
+        "expected rank-1 tensor for {key}, got {:?}",
+        buffer.shape
+    );
+    Ok(Tensor::<B, 1>::from_data(
+        TensorData::new(buffer.data, [buffer.shape[0]]),
+        (device, <B::FloatElem as Element>::dtype()),
+    ))
+}
+
+pub(crate) fn tensor2_from_repo<B: Backend>(
+    repo: &dyn WeightRepo,
+    key: &str,
+    device: &B::Device,
+) -> Result<Tensor<B, 2>> {
+    let buffer = repo.tensor_data(key)?;
+    ensure!(
+        buffer.shape.len() == 2,
+        "expected rank-2 tensor for {key}, got {:?}",
+        buffer.shape
+    );
+    tensor2_from_f32_data::<B>(buffer.data, [buffer.shape[0], buffer.shape[1]], device)
+}
+
+pub(crate) fn tensor2_transposed_from_repo<B: Backend>(
+    repo: &dyn WeightRepo,
+    key: &str,
+    device: &B::Device,
+) -> Result<Tensor<B, 2>> {
+    let buffer = repo.tensor_data(key)?;
+    ensure!(
+        buffer.shape.len() == 2,
+        "expected rank-2 tensor for {key}, got {:?}",
+        buffer.shape
+    );
+    let rows = buffer.shape[0];
+    let cols = buffer.shape[1];
+    let mut transposed = vec![0.0f32; buffer.data.len()];
+    for row in 0..rows {
+        let src = row * cols;
+        for col in 0..cols {
+            transposed[col * rows + row] = buffer.data[src + col];
+        }
+    }
+    tensor2_from_f32_data::<B>(transposed, [cols, rows], device)
+}
+
+pub(crate) fn cat_tensor1_from_repo<B: Backend>(
+    repo: &dyn WeightRepo,
+    keys: &[String],
+    shape: [usize; 1],
+    device: &B::Device,
+) -> Result<Tensor<B, 1>> {
+    let mut data = Vec::new();
+    for key in keys {
+        let buffer = repo.tensor_data(key)?;
+        ensure!(
+            buffer.shape.len() == 1,
+            "expected rank-1 tensor for {key}, got {:?}",
+            buffer.shape
+        );
+        data.extend(buffer.data);
+    }
+    Ok(Tensor::<B, 1>::from_data(
+        TensorData::new(data, shape),
+        (device, <B::FloatElem as Element>::dtype()),
+    ))
+}
+
+pub(crate) fn cat_tensor2_from_repo<B: Backend>(
+    repo: &dyn WeightRepo,
+    keys: &[String],
+    shape: [usize; 2],
+    device: &B::Device,
+) -> Result<Tensor<B, 2>> {
+    let mut data = Vec::new();
+    for key in keys {
+        let buffer = repo.tensor_data(key)?;
+        ensure!(
+            buffer.shape.len() == 2,
+            "expected rank-2 tensor for {key}, got {:?}",
+            buffer.shape
+        );
+        data.extend(buffer.data);
+    }
+    tensor2_from_f32_data::<B>(data, shape, device)
+}
+
 pub(crate) struct SafetensorRepo {
     files: Vec<SafeTensors<'static>>,
 }
@@ -140,7 +244,6 @@ impl SafetensorRepo {
         }
         Err(anyhow!("missing tensor key: {key}"))
     }
-
     pub(crate) fn tensor1<B: Backend>(
         &self,
         key: &str,
@@ -197,6 +300,16 @@ impl SafetensorRepo {
             data.extend(view_to_f32_vec(view)?);
         }
         tensor2_from_f32_data::<B>(data, shape, device)
+    }
+}
+
+impl WeightRepo for SafetensorRepo {
+    fn tensor_data(&self, key: &str) -> Result<TensorBuffer> {
+        let view = self.tensor_view(key)?;
+        Ok(TensorBuffer {
+            shape: view.shape().to_vec(),
+            data: view_to_f32_vec(view)?,
+        })
     }
 }
 

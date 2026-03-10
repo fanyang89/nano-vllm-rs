@@ -36,15 +36,13 @@ pub struct Qwen2ForCausalLM<B: Backend> {
 }
 
 impl<B: Backend<IntElem = i32>> Qwen2ForCausalLM<B> {
-    pub fn new(
+    pub(crate) fn new(
         config: &ModelConfig,
-        model_path: &std::path::Path,
+        repo: &dyn WeightRepo,
         device: &B::Device,
     ) -> Result<Self> {
-        let repo = SafetensorRepo::from_model_dir(model_path)?;
-
-        let embed_tokens = repo.tensor2::<B>("model.embed_tokens.weight", device)?;
-        let norm_w = repo.tensor1::<B>("model.norm.weight", device)?;
+        let embed_tokens = tensor2_from_repo::<B>(repo, "model.embed_tokens.weight", device)?;
+        let norm_w = tensor1_from_repo::<B>(repo, "model.norm.weight", device)?;
 
         let head_dim = config.head_dim();
         let q_size = config.num_attention_heads * head_dim;
@@ -54,7 +52,8 @@ impl<B: Backend<IntElem = i32>> Qwen2ForCausalLM<B> {
         for i in 0..config.num_hidden_layers {
             let base = format!("model.layers.{i}");
 
-            let qkv_proj_w = repo.cat_tensor2::<B>(
+            let qkv_proj_w = cat_tensor2_from_repo::<B>(
+                repo,
                 &[
                     format!("{base}.self_attn.q_proj.weight"),
                     format!("{base}.self_attn.k_proj.weight"),
@@ -64,7 +63,8 @@ impl<B: Backend<IntElem = i32>> Qwen2ForCausalLM<B> {
                 device,
             )?;
 
-            let qkv_proj_bias = repo.cat_tensor1::<B>(
+            let qkv_proj_bias = cat_tensor1_from_repo::<B>(
+                repo,
                 &[
                     format!("{base}.self_attn.q_proj.bias"),
                     format!("{base}.self_attn.k_proj.bias"),
@@ -74,7 +74,8 @@ impl<B: Backend<IntElem = i32>> Qwen2ForCausalLM<B> {
                 device,
             )?;
 
-            let gate_up_w = repo.cat_tensor2::<B>(
+            let gate_up_w = cat_tensor2_from_repo::<B>(
+                repo,
                 &[
                     format!("{base}.mlp.gate_proj.weight"),
                     format!("{base}.mlp.up_proj.weight"),
@@ -86,15 +87,33 @@ impl<B: Backend<IntElem = i32>> Qwen2ForCausalLM<B> {
             layers.push(LayerWeights {
                 qkv_proj_w,
                 qkv_proj_bias,
-                o_proj_w: repo.tensor2::<B>(&format!("{base}.self_attn.o_proj.weight"), device)?,
-                o_proj_bias: repo
-                    .tensor1::<B>(&format!("{base}.self_attn.o_proj.bias"), device)
-                    .ok(),
+                o_proj_w: tensor2_from_repo::<B>(
+                    repo,
+                    &format!("{base}.self_attn.o_proj.weight"),
+                    device,
+                )?,
+                o_proj_bias: tensor1_from_repo::<B>(
+                    repo,
+                    &format!("{base}.self_attn.o_proj.bias"),
+                    device,
+                )
+                .ok(),
                 gate_up_w,
-                down_proj_w: repo.tensor2::<B>(&format!("{base}.mlp.down_proj.weight"), device)?,
-                input_ln_w: repo.tensor1::<B>(&format!("{base}.input_layernorm.weight"), device)?,
-                post_ln_w: repo
-                    .tensor1::<B>(&format!("{base}.post_attention_layernorm.weight"), device)?,
+                down_proj_w: tensor2_from_repo::<B>(
+                    repo,
+                    &format!("{base}.mlp.down_proj.weight"),
+                    device,
+                )?,
+                input_ln_w: tensor1_from_repo::<B>(
+                    repo,
+                    &format!("{base}.input_layernorm.weight"),
+                    device,
+                )?,
+                post_ln_w: tensor1_from_repo::<B>(
+                    repo,
+                    &format!("{base}.post_attention_layernorm.weight"),
+                    device,
+                )?,
                 attn: Attention::new(
                     config.num_attention_heads,
                     config.num_key_value_heads,
@@ -115,9 +134,9 @@ impl<B: Backend<IntElem = i32>> Qwen2ForCausalLM<B> {
         }
 
         let lm_head_weight_t = if config.tie_word_embeddings {
-            repo.tensor2_transposed::<B>("model.embed_tokens.weight", device)?
+            tensor2_transposed_from_repo::<B>(repo, "model.embed_tokens.weight", device)?
         } else {
-            repo.tensor2_transposed::<B>("lm_head.weight", device)?
+            tensor2_transposed_from_repo::<B>(repo, "lm_head.weight", device)?
         };
 
         Ok(Self {

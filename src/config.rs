@@ -131,8 +131,12 @@ pub struct EngineConfig {
 impl EngineConfig {
     pub fn new(model_path: PathBuf, model_config: &ModelConfig) -> Result<Self> {
         ensure!(
-            model_path.is_dir() || model_path.extension().is_some_and(|ext| ext == "gguf"),
-            "model path must be a directory or .gguf file"
+            model_path.is_dir()
+                || model_path
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("gguf")),
+            "model path must be a HuggingFace model directory or a .gguf file"
         );
 
         let max_model_len = env_usize(
