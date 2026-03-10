@@ -7,6 +7,8 @@ use crate::backend::is_rocm_backend;
 #[cfg(feature = "rocm")]
 use crate::backend::RocmBackend;
 #[cfg(feature = "rocm")]
+use burn::tensor::TensorMetadata;
+#[cfg(feature = "rocm")]
 use burn::tensor::TensorPrimitive;
 #[cfg(feature = "rocm")]
 use burn_cubecl::cubecl;
@@ -16,6 +18,8 @@ use burn_cubecl::cubecl::prelude::*;
 use burn_cubecl::kernel::into_contiguous;
 #[cfg(feature = "rocm")]
 use burn_cubecl::tensor::CubeTensor;
+#[cfg(feature = "rocm")]
+use std::any::Any;
 
 pub fn single_decode_attention<B: Backend<IntElem = i32> + 'static>(
     q: &BurnTensor<B, 3>,
@@ -41,7 +45,7 @@ pub fn single_decode_attention<B: Backend<IntElem = i32> + 'static>(
         v.shape().as_slice() == k.shape().as_slice(),
         "k/v shape mismatch"
     );
-    Ok(Some(single_decode_attention_fallback(
+    Ok(Some(single_decode_attention_impl(
         q,
         k,
         v,
@@ -91,14 +95,17 @@ pub fn single_decode_attention_blocks<B: Backend<IntElem = i32> + 'static>(
         );
         let block_len = k_block.shape().as_slice()[0];
         let kh = k_block.clone().swap_dims(0, 1).swap_dims(1, 2);
-        score_parts.push(qh.clone().matmul(kh).mul_scalar(scale).cast(DType::F32));
+        score_parts.push(
+            rocm_decode_scores(&qh, &kh, scale)
+                .unwrap_or_else(|| qh.clone().matmul(kh).mul_scalar(scale).cast(DType::F32)),
+        );
         block_lens.push(block_len);
     }
 
     let attn = if score_parts.len() == 1 {
-        softmax(score_parts.pop().expect("checked"), 2).cast(native_dtype)
+        softmax(score_parts.pop().expect("checked"), 2)
     } else {
-        softmax(BurnTensor::<B, 3>::cat(score_parts, 2), 2).cast(native_dtype)
+        softmax(BurnTensor::<B, 3>::cat(score_parts, 2), 2)
     };
 
     let mut out: Option<BurnTensor<B, 3>> = None;
@@ -108,7 +115,8 @@ pub fn single_decode_attention_blocks<B: Backend<IntElem = i32> + 'static>(
             .clone()
             .slice([0..num_kv_heads, 0..groups, start..start + block_len]);
         let vh = v_block.clone().swap_dims(0, 1);
-        let part = weights.matmul(vh);
+        let part = rocm_decode_values(&weights, &vh)
+            .unwrap_or_else(|| weights.cast(native_dtype).matmul(vh));
         out = Some(match out {
             Some(acc) => acc + part,
             None => part,
@@ -121,7 +129,7 @@ pub fn single_decode_attention_blocks<B: Backend<IntElem = i32> + 'static>(
     ))
 }
 
-fn single_decode_attention_fallback<B: Backend<IntElem = i32>>(
+fn single_decode_attention_impl<B: Backend<IntElem = i32> + 'static>(
     q: &BurnTensor<B, 3>,
     k: &BurnTensor<B, 3>,
     v: &BurnTensor<B, 3>,
@@ -135,10 +143,66 @@ fn single_decode_attention_fallback<B: Backend<IntElem = i32>>(
     let qh = q.clone().reshape([num_kv_heads, groups, head_dim]);
     let kh = k.clone().swap_dims(0, 1).swap_dims(1, 2);
     let vh = v.clone().swap_dims(0, 1);
-    let attn = qh.matmul(kh).mul_scalar(scale).cast(DType::F32);
-    let attn = softmax(attn, 2).cast(native_dtype);
-    let out = attn.matmul(vh);
+    let attn = rocm_decode_scores(&qh, &kh, scale)
+        .unwrap_or_else(|| qh.matmul(kh).mul_scalar(scale).cast(DType::F32));
+    let attn = softmax(attn, 2);
+    let out = rocm_decode_values(&attn, &vh).unwrap_or_else(|| attn.cast(native_dtype).matmul(vh));
     out.reshape([1, num_heads, head_dim])
+}
+
+fn rocm_decode_scores<B: Backend<IntElem = i32> + 'static>(
+    q: &BurnTensor<B, 3>,
+    k_t: &BurnTensor<B, 3>,
+    scale: f32,
+) -> Option<BurnTensor<B, 3>> {
+    #[cfg(feature = "rocm")]
+    {
+        if !is_rocm_backend::<B>() {
+            return None;
+        }
+
+        let q = primitive_to_rocm(q.clone().cast(DType::F32).into_primitive()).ok()?;
+        let k_t = primitive_to_rocm(k_t.clone().cast(DType::F32).into_primitive()).ok()?;
+        let q = extract_float_primitive(q).ok()?;
+        let k_t = extract_float_primitive(k_t).ok()?;
+        let out = score_kernel_skeleton_from_primitives(q, k_t, scale).ok()?;
+        let out = primitive_from_rocm::<B>(TensorPrimitive::Float(out)).ok()?;
+        return Some(BurnTensor::<B, 3>::from_primitive(out));
+    }
+
+    #[cfg(not(feature = "rocm"))]
+    {
+        let _ = (q, k_t, scale);
+        None
+    }
+}
+
+fn rocm_decode_values<B: Backend<IntElem = i32> + 'static>(
+    attn: &BurnTensor<B, 3>,
+    v_h: &BurnTensor<B, 3>,
+) -> Option<BurnTensor<B, 3>> {
+    #[cfg(feature = "rocm")]
+    {
+        if !is_rocm_backend::<B>() {
+            return None;
+        }
+
+        let attn = primitive_to_rocm(attn.clone().cast(DType::F32).into_primitive()).ok()?;
+        let v_h = primitive_to_rocm(v_h.clone().cast(DType::F32).into_primitive()).ok()?;
+        let attn = extract_float_primitive(attn).ok()?;
+        let v_h = extract_float_primitive(v_h).ok()?;
+        let out = value_kernel_skeleton_from_primitives(attn, v_h).ok()?;
+        let out = primitive_from_rocm::<B>(TensorPrimitive::Float(out)).ok()?;
+        return Some(
+            BurnTensor::<B, 3>::from_primitive(out).cast(<B::FloatElem as Element>::dtype()),
+        );
+    }
+
+    #[cfg(not(feature = "rocm"))]
+    {
+        let _ = (attn, v_h);
+        None
+    }
 }
 
 #[cfg(feature = "rocm")]
@@ -156,9 +220,23 @@ pub fn score_kernel_skeleton(
 
     let q = extract_float_primitive(q.clone().cast(DType::F32).into_primitive())?;
     let k_t = extract_float_primitive(k_t.clone().cast(DType::F32).into_primitive())?;
+    let out = score_kernel_skeleton_from_primitives(q, k_t, scale)?;
+
+    Ok(BurnTensor::<RocmBackend, 3>::from_primitive(
+        TensorPrimitive::Float(out),
+    ))
+}
+
+#[cfg(feature = "rocm")]
+fn score_kernel_skeleton_from_primitives(
+    q: CubeTensor<cubecl::hip::HipRuntime>,
+    k_t: CubeTensor<cubecl::hip::HipRuntime>,
+    scale: f32,
+) -> Result<CubeTensor<cubecl::hip::HipRuntime>> {
     let q = into_contiguous(q);
     let k_t = into_contiguous(k_t);
-
+    let q_shape = q.shape().as_slice().to_vec();
+    let k_shape = k_t.shape().as_slice().to_vec();
     let out_shape = [k_shape[0], q_shape[1], k_shape[2]];
     let out = BurnTensor::<RocmBackend, 3>::zeros(out_shape, &q.device).cast(DType::F32);
     let out = extract_float_primitive(out.into_primitive())?;
@@ -185,9 +263,44 @@ pub fn score_kernel_skeleton(
     )
     .map_err(|err| anyhow::anyhow!(err.to_string()))?;
 
-    Ok(BurnTensor::<RocmBackend, 3>::from_primitive(
-        TensorPrimitive::Float(out),
-    ))
+    Ok(out)
+}
+
+#[cfg(feature = "rocm")]
+fn value_kernel_skeleton_from_primitives(
+    attn: CubeTensor<cubecl::hip::HipRuntime>,
+    v_h: CubeTensor<cubecl::hip::HipRuntime>,
+) -> Result<CubeTensor<cubecl::hip::HipRuntime>> {
+    let attn = into_contiguous(attn);
+    let v_h = into_contiguous(v_h);
+    let attn_shape = attn.shape().as_slice().to_vec();
+    let v_shape = v_h.shape().as_slice().to_vec();
+    let out_shape = [attn_shape[0], attn_shape[1], v_shape[2]];
+    let out = BurnTensor::<RocmBackend, 3>::zeros(out_shape, &attn.device).cast(DType::F32);
+    let out = extract_float_primitive(out.into_primitive())?;
+
+    let cube_dim = CubeDim::new(&attn.client, out_shape.iter().product::<usize>());
+    let cube_count = cubecl::calculate_cube_count_elemwise(
+        &attn.client,
+        out_shape.iter().product::<usize>(),
+        cube_dim,
+    );
+
+    value_skeleton_kernel::launch(
+        &attn.client,
+        cube_count,
+        cube_dim,
+        out.required_address_type(),
+        attn.as_array_arg::<f32>(1),
+        v_h.as_array_arg::<f32>(1),
+        out.as_array_arg::<f32>(1),
+        ScalarArg::new(attn_shape[1]),
+        ScalarArg::new(attn_shape[2]),
+        ScalarArg::new(v_shape[2]),
+    )
+    .map_err(|err| anyhow::anyhow!(err.to_string()))?;
+
+    Ok(out)
 }
 
 #[cfg(feature = "rocm")]
@@ -198,6 +311,28 @@ fn extract_float_primitive(
         TensorPrimitive::Float(tensor) => Ok(tensor),
         _ => anyhow::bail!("expected float tensor primitive"),
     }
+}
+
+#[cfg(feature = "rocm")]
+fn primitive_to_rocm<B: Backend + 'static>(
+    primitive: TensorPrimitive<B>,
+) -> Result<TensorPrimitive<RocmBackend>> {
+    let boxed: Box<dyn Any> = Box::new(primitive);
+    boxed
+        .downcast::<TensorPrimitive<RocmBackend>>()
+        .map(|it| *it)
+        .map_err(|_| anyhow::anyhow!("expected ROCm tensor primitive"))
+}
+
+#[cfg(feature = "rocm")]
+fn primitive_from_rocm<B: Backend + 'static>(
+    primitive: TensorPrimitive<RocmBackend>,
+) -> Result<TensorPrimitive<B>> {
+    let boxed: Box<dyn Any> = Box::new(primitive);
+    boxed
+        .downcast::<TensorPrimitive<B>>()
+        .map(|it| *it)
+        .map_err(|_| anyhow::anyhow!("failed to convert ROCm primitive back to backend tensor"))
 }
 
 #[cfg(feature = "rocm")]
@@ -229,4 +364,33 @@ fn score_skeleton_kernel(
     }
 
     out[ABSOLUTE_POS] = sum * scale;
+}
+
+#[cfg(feature = "rocm")]
+#[cube(launch, address_type = "dynamic")]
+fn value_skeleton_kernel(
+    attn: &Array<f32>,
+    v_h: &Array<f32>,
+    out: &mut Array<f32>,
+    groups: usize,
+    ctx_len: usize,
+    head_dim: usize,
+) {
+    if ABSOLUTE_POS >= out.len() {
+        terminate!();
+    }
+
+    let d = ABSOLUTE_POS % head_dim;
+    let row = ABSOLUTE_POS / head_dim;
+    let group = row % groups;
+    let kv_head = row / groups;
+    let mut sum = 0.0;
+
+    for ctx in 0..ctx_len {
+        let attn_idx = (kv_head * groups + group) * ctx_len + ctx;
+        let v_idx = (kv_head * ctx_len + ctx) * head_dim + d;
+        sum += attn[attn_idx] * v_h[v_idx];
+    }
+
+    out[ABSOLUTE_POS] = sum;
 }
