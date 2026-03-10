@@ -1,6 +1,8 @@
 use anyhow::{ensure, Result};
 use burn::tensor::activation::softmax;
 use burn::tensor::{backend::Backend, DType, Element, Tensor as BurnTensor};
+#[cfg(feature = "rocm")]
+use tracing::info;
 
 use crate::backend::is_rocm_backend;
 
@@ -51,6 +53,11 @@ fn rocm_decode_value_enabled() -> bool {
 #[cfg(feature = "rocm")]
 fn rocm_decode_block_merge_enabled() -> bool {
     env_flag("NANO_VLLM_ROCM_DECODE_BLOCK_MERGE").unwrap_or_else(rocm_decode_kernels_enabled)
+}
+
+#[cfg(feature = "rocm")]
+fn rocm_decode_debug_enabled() -> bool {
+    env_flag("NANO_VLLM_ROCM_DECODE_DEBUG").unwrap_or(false)
 }
 
 pub fn single_decode_attention<B: Backend<IntElem = i32> + 'static>(
@@ -257,13 +264,29 @@ fn rocm_decode_scores<B: Backend<IntElem = i32> + 'static>(
             return None;
         }
 
-        let q = primitive_to_rocm(q.clone().cast(DType::F32).into_primitive()).ok()?;
-        let k_t = primitive_to_rocm(k_t.clone().cast(DType::F32).into_primitive()).ok()?;
-        let q = extract_float_primitive(q).ok()?;
-        let k_t = extract_float_primitive(k_t).ok()?;
-        let out = score_kernel_skeleton_from_primitives(q, k_t, scale).ok()?;
+        let q_shape = q.shape();
+        let k_shape = k_t.shape();
+        let q_dims = q_shape.as_slice();
+        let k_dims = k_shape.as_slice();
+        let (q_flat, k_flat) = prepare_score_kernel_inputs(q, k_t);
+        let q_primitive = primitive_to_rocm(q_flat.into_primitive()).ok()?;
+        let k_t_primitive = primitive_to_rocm(k_flat.into_primitive()).ok()?;
+        let q_primitive = extract_float_primitive(q_primitive).ok()?;
+        let k_t_primitive = extract_float_primitive(k_t_primitive).ok()?;
+        let out = score_kernel_skeleton_from_primitives(
+            q_primitive,
+            k_t_primitive,
+            q_dims[0],
+            q_dims[1],
+            k_dims[2],
+            q_dims[2],
+            scale,
+        )
+        .ok()?;
         let out = primitive_from_rocm::<B>(TensorPrimitive::Float(out)).ok()?;
-        return Some(BurnTensor::<B, 3>::from_primitive(out));
+        let out = BurnTensor::<B, 3>::from_primitive(out);
+        debug_compare_score(q, k_t, scale, &out);
+        return Some(out);
     }
 
     #[cfg(not(feature = "rocm"))]
@@ -271,6 +294,27 @@ fn rocm_decode_scores<B: Backend<IntElem = i32> + 'static>(
         let _ = (q, k_t, scale);
         None
     }
+}
+
+#[cfg(feature = "rocm")]
+fn prepare_score_kernel_inputs<B: Backend<IntElem = i32>>(
+    q: &BurnTensor<B, 3>,
+    k_t: &BurnTensor<B, 3>,
+) -> (BurnTensor<B, 2>, BurnTensor<B, 2>) {
+    let q_shape = q.shape();
+    let k_shape = k_t.shape();
+    let q_dims = q_shape.as_slice();
+    let k_dims = k_shape.as_slice();
+    let q_flat = q
+        .clone()
+        .cast(DType::F32)
+        .reshape([q_dims[0] * q_dims[1], q_dims[2]]);
+    let k_flat = k_t
+        .clone()
+        .swap_dims(1, 2)
+        .cast(DType::F32)
+        .reshape([k_dims[0] * k_dims[2], k_dims[1]]);
+    (q_flat, k_flat)
 }
 
 fn rocm_decode_values<B: Backend<IntElem = i32> + 'static>(
@@ -310,11 +354,14 @@ fn rocm_decode_softmax<B: Backend<IntElem = i32> + 'static>(
             return None;
         }
 
-        let attn = primitive_to_rocm(attn.clone().cast(DType::F32).into_primitive()).ok()?;
-        let attn = extract_float_primitive(attn).ok()?;
-        let out = softmax_kernel_skeleton_from_primitives(attn).ok()?;
+        let attn_primitive =
+            primitive_to_rocm(attn.clone().cast(DType::F32).into_primitive()).ok()?;
+        let attn_primitive = extract_float_primitive(attn_primitive).ok()?;
+        let out = softmax_kernel_skeleton_from_primitives(attn_primitive).ok()?;
         let out = primitive_from_rocm::<B>(TensorPrimitive::Float(out)).ok()?;
-        return Some(BurnTensor::<B, 3>::from_primitive(out));
+        let out = BurnTensor::<B, 3>::from_primitive(out);
+        debug_compare_softmax(attn, &out);
+        return Some(out);
     }
 
     #[cfg(not(feature = "rocm"))]
@@ -337,9 +384,12 @@ pub fn score_kernel_skeleton(
     ensure!(q_shape[0] == k_shape[0], "kv head mismatch");
     ensure!(q_shape[2] == k_shape[1], "head dim mismatch");
 
-    let q = extract_float_primitive(q.clone().cast(DType::F32).into_primitive())?;
-    let k_t = extract_float_primitive(k_t.clone().cast(DType::F32).into_primitive())?;
-    let out = score_kernel_skeleton_from_primitives(q, k_t, scale)?;
+    let (q_flat, k_flat) = prepare_score_kernel_inputs(q, k_t);
+    let q = extract_float_primitive(q_flat.into_primitive())?;
+    let k_t = extract_float_primitive(k_flat.into_primitive())?;
+    let out = score_kernel_skeleton_from_primitives(
+        q, k_t, q_shape[0], q_shape[1], k_shape[2], q_shape[2], scale,
+    )?;
 
     Ok(BurnTensor::<RocmBackend, 3>::from_primitive(
         TensorPrimitive::Float(out),
@@ -350,21 +400,23 @@ pub fn score_kernel_skeleton(
 fn score_kernel_skeleton_from_primitives(
     q: CubeTensor<cubecl::hip::HipRuntime>,
     k_t: CubeTensor<cubecl::hip::HipRuntime>,
+    kv_heads: usize,
+    groups: usize,
+    ctx_len: usize,
+    head_dim: usize,
     scale: f32,
 ) -> Result<CubeTensor<cubecl::hip::HipRuntime>> {
     let q = into_contiguous(q);
     let k_t = into_contiguous(k_t);
-    let q_shape = q.shape().as_slice().to_vec();
-    let k_shape = k_t.shape().as_slice().to_vec();
-    let out_shape = [k_shape[0], q_shape[1], k_shape[2]];
+    let out_shape = [kv_heads, groups, ctx_len];
     let out = BurnTensor::<RocmBackend, 3>::zeros(out_shape, &q.device).cast(DType::F32);
     let out = extract_float_primitive(out.into_primitive())?;
 
-    let cube_dim = CubeDim::new(&q.client, out_shape.iter().product::<usize>());
-    let cube_count = cubecl::calculate_cube_count_elemwise(
-        &q.client,
-        out_shape.iter().product::<usize>(),
-        cube_dim,
+    let cube_dim = CubeDim::new_3d(16, 4, 1);
+    let cube_count = CubeCount::new_3d(
+        (out_shape[2] as u32).div_ceil(cube_dim.x),
+        (out_shape[1] as u32).div_ceil(cube_dim.y),
+        out_shape[0] as u32,
     );
 
     score_skeleton_kernel::launch(
@@ -375,9 +427,9 @@ fn score_kernel_skeleton_from_primitives(
         q.as_array_arg::<f32>(1),
         k_t.as_array_arg::<f32>(1),
         out.as_array_arg::<f32>(1),
-        ScalarArg::new(q_shape[1]),
-        ScalarArg::new(k_shape[2]),
-        ScalarArg::new(q_shape[2]),
+        ScalarArg::new(groups as u32),
+        ScalarArg::new(ctx_len as u32),
+        ScalarArg::new(head_dim as u32),
         ScalarArg::new(scale),
     )
     .map_err(|err| anyhow::anyhow!(err.to_string()))?;
@@ -398,11 +450,11 @@ fn value_kernel_skeleton_from_primitives(
     let out = BurnTensor::<RocmBackend, 3>::zeros(out_shape, &attn.device).cast(DType::F32);
     let out = extract_float_primitive(out.into_primitive())?;
 
-    let cube_dim = CubeDim::new(&attn.client, out_shape.iter().product::<usize>());
-    let cube_count = cubecl::calculate_cube_count_elemwise(
-        &attn.client,
-        out_shape.iter().product::<usize>(),
-        cube_dim,
+    let cube_dim = CubeDim::new_3d(16, 4, 1);
+    let cube_count = CubeCount::new_3d(
+        (out_shape[2] as u32).div_ceil(cube_dim.x),
+        (out_shape[1] as u32).div_ceil(cube_dim.y),
+        out_shape[0] as u32,
     );
 
     value_skeleton_kernel::launch(
@@ -435,9 +487,12 @@ fn softmax_kernel_skeleton_from_primitives(
     .cast(DType::F32);
     let out = extract_float_primitive(out.into_primitive())?;
 
-    let rows = attn_shape[0] * attn_shape[1];
-    let cube_dim = CubeDim::new(&attn.client, rows);
-    let cube_count = cubecl::calculate_cube_count_elemwise(&attn.client, rows, cube_dim);
+    let cube_dim = CubeDim::new_3d(16, 4, 1);
+    let cube_count = CubeCount::new_3d(
+        (attn_shape[1] as u32).div_ceil(cube_dim.x),
+        (attn_shape[0] as u32).div_ceil(cube_dim.y),
+        1,
+    );
 
     softmax_skeleton_kernel::launch(
         &attn.client,
@@ -446,8 +501,9 @@ fn softmax_kernel_skeleton_from_primitives(
         out.required_address_type(),
         attn.as_array_arg::<f32>(1),
         out.as_array_arg::<f32>(1),
-        ScalarArg::new(attn_shape[1]),
-        ScalarArg::new(attn_shape[2]),
+        ScalarArg::new(attn_shape[0] as u32),
+        ScalarArg::new(attn_shape[1] as u32),
+        ScalarArg::new(attn_shape[2] as u32),
     )
     .map_err(|err| anyhow::anyhow!(err.to_string()))?;
 
@@ -487,34 +543,102 @@ fn primitive_from_rocm<B: Backend + 'static>(
 }
 
 #[cfg(feature = "rocm")]
+fn debug_compare_score<B: Backend<IntElem = i32> + 'static>(
+    q: &BurnTensor<B, 3>,
+    k_t: &BurnTensor<B, 3>,
+    scale: f32,
+    kernel_out: &BurnTensor<B, 3>,
+) {
+    if !rocm_decode_debug_enabled() {
+        return;
+    }
+    let reference = q
+        .clone()
+        .matmul(k_t.clone())
+        .mul_scalar(scale)
+        .cast(DType::F32);
+    log_tensor_diff("score", kernel_out, &reference);
+}
+
+#[cfg(feature = "rocm")]
+fn debug_compare_softmax<B: Backend<IntElem = i32> + 'static>(
+    attn: &BurnTensor<B, 3>,
+    kernel_out: &BurnTensor<B, 3>,
+) {
+    if !rocm_decode_debug_enabled() {
+        return;
+    }
+    let reference = softmax(attn.clone(), 2);
+    log_tensor_diff("softmax", kernel_out, &reference);
+}
+
+#[cfg(feature = "rocm")]
+fn log_tensor_diff<B: Backend<IntElem = i32> + 'static>(
+    name: &str,
+    got: &BurnTensor<B, 3>,
+    expected: &BurnTensor<B, 3>,
+) {
+    let got = got.to_data().to_vec::<f32>();
+    let expected = expected.to_data().to_vec::<f32>();
+    let (Ok(got), Ok(expected)) = (got, expected) else {
+        return;
+    };
+    if got.len() != expected.len() || got.is_empty() {
+        return;
+    }
+
+    let mut max_abs = 0.0f32;
+    let mut max_idx = 0usize;
+    for (i, (g, e)) in got.iter().zip(expected.iter()).enumerate() {
+        let diff = (g - e).abs();
+        if diff > max_abs {
+            max_abs = diff;
+            max_idx = i;
+        }
+    }
+
+    let sample_end = got.len().min(8);
+    info!(
+        target: "rocm_decode_debug",
+        stage = name,
+        max_abs,
+        max_idx,
+        got = ?&got[..sample_end],
+        expected = ?&expected[..sample_end],
+        "rocm decode stage diff"
+    );
+}
+
+#[cfg(feature = "rocm")]
 #[cube(launch, address_type = "dynamic")]
 fn score_skeleton_kernel(
     q: &Array<f32>,
     k_t: &Array<f32>,
     out: &mut Array<f32>,
-    groups: usize,
-    ctx_len: usize,
-    head_dim: usize,
+    groups: u32,
+    ctx_len: u32,
+    head_dim: u32,
     scale: f32,
 ) {
-    if ABSOLUTE_POS >= out.len() {
+    let ctx = ABSOLUTE_POS_X;
+    let group = ABSOLUTE_POS_Y;
+    let kv_head = ABSOLUTE_POS_Z;
+    let out_kv_heads = out.len() as u32 / (groups * ctx_len);
+    if kv_head >= out_kv_heads || group >= groups || ctx >= ctx_len {
         terminate!();
     }
 
-    let ctx = ABSOLUTE_POS % ctx_len;
-    let row = ABSOLUTE_POS / ctx_len;
-    let group = row % groups;
-    let kv_head = row / groups;
-    let q_head = kv_head * groups + group;
     let mut sum = 0.0;
+    let out_idx = ((kv_head * groups + group) * ctx_len + ctx) as usize;
+    let q_head = kv_head * groups + group;
 
     for d in 0..head_dim {
-        let q_idx = q_head * head_dim + d;
-        let k_idx = (kv_head * head_dim + d) * ctx_len + ctx;
+        let q_idx = (q_head * head_dim + d) as usize;
+        let k_idx = ((kv_head * ctx_len + ctx) * head_dim + d) as usize;
         sum += q[q_idx] * k_t[k_idx];
     }
 
-    out[ABSOLUTE_POS] = sum * scale;
+    out[out_idx] = sum * scale;
 }
 
 #[cfg(feature = "rocm")]
@@ -527,15 +651,15 @@ fn value_skeleton_kernel(
     ctx_len: usize,
     head_dim: usize,
 ) {
-    if ABSOLUTE_POS >= out.len() {
+    let d = ABSOLUTE_POS_X as usize;
+    let group = ABSOLUTE_POS_Y as usize;
+    let kv_head = ABSOLUTE_POS_Z as usize;
+    if kv_head >= out.len() / (groups * head_dim) || group >= groups || d >= head_dim {
         terminate!();
     }
 
-    let d = ABSOLUTE_POS % head_dim;
-    let row = ABSOLUTE_POS / head_dim;
-    let group = row % groups;
-    let kv_head = row / groups;
     let mut sum = 0.0;
+    let out_idx = (kv_head * groups + group) * head_dim + d;
 
     for ctx in 0..ctx_len {
         let attn_idx = (kv_head * groups + group) * ctx_len + ctx;
@@ -543,23 +667,29 @@ fn value_skeleton_kernel(
         sum += attn[attn_idx] * v_h[v_idx];
     }
 
-    out[ABSOLUTE_POS] = sum;
+    out[out_idx] = sum;
 }
 
 #[cfg(feature = "rocm")]
 #[cube(launch, address_type = "dynamic")]
-fn softmax_skeleton_kernel(attn: &Array<f32>, out: &mut Array<f32>, groups: usize, ctx_len: usize) {
-    let row = ABSOLUTE_POS;
-    let rows = out.len() / ctx_len;
-    if row >= rows {
+fn softmax_skeleton_kernel(
+    attn: &Array<f32>,
+    out: &mut Array<f32>,
+    kv_heads: u32,
+    groups: u32,
+    ctx_len: u32,
+) {
+    let group = ABSOLUTE_POS_X;
+    let kv_head = ABSOLUTE_POS_Y;
+    if kv_head >= kv_heads || group >= groups {
         terminate!();
     }
 
-    let _group = row % groups;
-    let base = row * ctx_len;
+    let base = ((kv_head * groups + group) * ctx_len) as usize;
     let mut max_val = attn[base];
     for ctx in 1..ctx_len {
-        let val = attn[base + ctx];
+        let idx = (base + ctx as usize) as usize;
+        let val = attn[idx];
         if val > max_val {
             max_val = val;
         }
@@ -567,12 +697,14 @@ fn softmax_skeleton_kernel(attn: &Array<f32>, out: &mut Array<f32>, groups: usiz
 
     let mut sum = 0.0;
     for ctx in 0..ctx_len {
-        let ex = f32::exp(attn[base + ctx] - max_val);
-        out[base + ctx] = ex;
+        let idx = (base + ctx as usize) as usize;
+        let ex = f32::exp(attn[idx] - max_val);
+        out[idx] = ex;
         sum += ex;
     }
 
     for ctx in 0..ctx_len {
-        out[base + ctx] /= sum;
+        let idx = (base + ctx as usize) as usize;
+        out[idx] /= sum;
     }
 }
