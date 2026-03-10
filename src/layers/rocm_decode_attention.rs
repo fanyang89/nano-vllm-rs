@@ -412,12 +412,9 @@ fn score_kernel_skeleton_from_primitives(
     let out = BurnTensor::<RocmBackend, 3>::zeros(out_shape, &q.device).cast(DType::F32);
     let out = extract_float_primitive(out.into_primitive())?;
 
-    let cube_dim = CubeDim::new_3d(16, 4, 1);
-    let cube_count = CubeCount::new_3d(
-        (out_shape[2] as u32).div_ceil(cube_dim.x),
-        (out_shape[1] as u32).div_ceil(cube_dim.y),
-        out_shape[0] as u32,
-    );
+    let num_elems = out_shape.iter().product::<usize>();
+    let cube_dim = CubeDim::new_3d(256, 1, 1);
+    let cube_count = CubeCount::new_3d((num_elems as u32).div_ceil(cube_dim.x), 1, 1);
 
     score_skeleton_kernel::launch(
         &q.client,
@@ -427,9 +424,9 @@ fn score_kernel_skeleton_from_primitives(
         q.as_array_arg::<f32>(1),
         k_t.as_array_arg::<f32>(1),
         out.as_array_arg::<f32>(1),
-        ScalarArg::new(groups as u32),
-        ScalarArg::new(ctx_len as u32),
-        ScalarArg::new(head_dim as u32),
+        ScalarArg::new(groups),
+        ScalarArg::new(ctx_len),
+        ScalarArg::new(head_dim),
         ScalarArg::new(scale),
     )
     .map_err(|err| anyhow::anyhow!(err.to_string()))?;
@@ -578,12 +575,14 @@ fn log_tensor_diff<B: Backend<IntElem = i32> + 'static>(
     got: &BurnTensor<B, 3>,
     expected: &BurnTensor<B, 3>,
 ) {
+    let shape = got.shape();
+    let dims = shape.as_slice();
     let got = got.to_data().to_vec::<f32>();
     let expected = expected.to_data().to_vec::<f32>();
     let (Ok(got), Ok(expected)) = (got, expected) else {
         return;
     };
-    if got.len() != expected.len() || got.is_empty() {
+    if got.len() != expected.len() || got.is_empty() || dims.len() != 3 {
         return;
     }
 
@@ -597,12 +596,25 @@ fn log_tensor_diff<B: Backend<IntElem = i32> + 'static>(
         }
     }
 
+    let row_size = dims[2];
+    let plane_size = dims[1] * row_size;
+    let i0 = max_idx / plane_size;
+    let rem = max_idx % plane_size;
+    let i1 = rem / row_size;
+    let i2 = rem % row_size;
+    let got_at_max = got[max_idx];
+    let expected_at_max = expected[max_idx];
+
     let sample_end = got.len().min(8);
     info!(
         target: "rocm_decode_debug",
         stage = name,
+        shape = ?dims,
         max_abs,
         max_idx,
+        max_coord = ?[i0, i1, i2],
+        got_at_max,
+        expected_at_max,
         got = ?&got[..sample_end],
         expected = ?&expected[..sample_end],
         "rocm decode stage diff"
@@ -615,21 +627,21 @@ fn score_skeleton_kernel(
     q: &Array<f32>,
     k_t: &Array<f32>,
     out: &mut Array<f32>,
-    groups: u32,
-    ctx_len: u32,
-    head_dim: u32,
+    groups: usize,
+    ctx_len: usize,
+    head_dim: usize,
     scale: f32,
 ) {
-    let ctx = ABSOLUTE_POS_X;
-    let group = ABSOLUTE_POS_Y;
-    let kv_head = ABSOLUTE_POS_Z;
-    let out_kv_heads = out.len() as u32 / (groups * ctx_len);
-    if kv_head >= out_kv_heads || group >= groups || ctx >= ctx_len {
+    if ABSOLUTE_POS >= out.len() {
         terminate!();
     }
 
+    let ctx = ABSOLUTE_POS % ctx_len;
+    let row = ABSOLUTE_POS / ctx_len;
+    let group = row % groups;
+    let kv_head = row / groups;
     let mut sum = 0.0;
-    let out_idx = ((kv_head * groups + group) * ctx_len + ctx) as usize;
+    let out_idx = ABSOLUTE_POS as usize;
     let q_head = kv_head * groups + group;
 
     for d in 0..head_dim {
