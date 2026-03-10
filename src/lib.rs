@@ -9,7 +9,10 @@ pub mod layers;
 pub mod model;
 pub mod utils;
 
+pub mod server;
+
 pub use engine::llm_engine::{
-    GenerationOutput, GenerationStats, LLMEngine, ProgressConfig, RuntimeDevice,
+    FinishReason, GenerationOutput, GenerationStats, LLMEngine, ProgressConfig, RuntimeDevice,
+    TokenEvent,
 };
 pub use sampling_params::SamplingParams;

@@ -41,6 +41,20 @@ pub struct GenerationOutput {
     pub token_ids: Vec<u32>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FinishReason {
+    Stop,
+    Length,
+}
+
+#[derive(Debug, Clone)]
+pub struct TokenEvent {
+    pub seq_id: usize,
+    pub token_id: u32,
+    pub is_finished: bool,
+    pub finish_reason: Option<FinishReason>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct GenerationStats {
     pub total_time_s: f64,
@@ -308,6 +322,87 @@ impl LLMEngine {
             Self::Rocm(engine) => engine.generate_with_stats(prompts, sampling_params, progress),
         }
     }
+
+    pub fn add_formatted_request_returning_id(
+        &mut self,
+        prompt: &str,
+        sampling_params: &SamplingParams,
+    ) -> Result<usize> {
+        match self {
+            #[cfg(feature = "cpu")]
+            Self::Cpu(engine) => engine.add_formatted_request_returning_id(prompt, sampling_params),
+            #[cfg(feature = "cuda")]
+            Self::Cuda(engine) => engine.add_formatted_request_returning_id(prompt, sampling_params),
+            #[cfg(feature = "rocm")]
+            Self::Rocm(engine) => engine.add_formatted_request_returning_id(prompt, sampling_params),
+        }
+    }
+
+    pub fn step_once(&mut self) -> Result<Vec<TokenEvent>> {
+        match self {
+            #[cfg(feature = "cpu")]
+            Self::Cpu(engine) => engine.step_once(),
+            #[cfg(feature = "cuda")]
+            Self::Cuda(engine) => engine.step_once(),
+            #[cfg(feature = "rocm")]
+            Self::Rocm(engine) => engine.step_once(),
+        }
+    }
+
+    pub fn decode_tokens(&self, token_ids: &[u32]) -> String {
+        match self {
+            #[cfg(feature = "cpu")]
+            Self::Cpu(engine) => engine.decode_tokens(token_ids),
+            #[cfg(feature = "cuda")]
+            Self::Cuda(engine) => engine.decode_tokens(token_ids),
+            #[cfg(feature = "rocm")]
+            Self::Rocm(engine) => engine.decode_tokens(token_ids),
+        }
+    }
+
+    pub fn has_pending(&self) -> bool {
+        match self {
+            #[cfg(feature = "cpu")]
+            Self::Cpu(engine) => engine.has_pending(),
+            #[cfg(feature = "cuda")]
+            Self::Cuda(engine) => engine.has_pending(),
+            #[cfg(feature = "rocm")]
+            Self::Rocm(engine) => engine.has_pending(),
+        }
+    }
+
+    pub fn chat_format(&self) -> ChatFormat {
+        match self {
+            #[cfg(feature = "cpu")]
+            Self::Cpu(engine) => engine.chat_format,
+            #[cfg(feature = "cuda")]
+            Self::Cuda(engine) => engine.chat_format,
+            #[cfg(feature = "rocm")]
+            Self::Rocm(engine) => engine.chat_format,
+        }
+    }
+
+    pub fn completion_token_ids(&self, seq_id: usize) -> Option<Vec<u32>> {
+        match self {
+            #[cfg(feature = "cpu")]
+            Self::Cpu(engine) => engine.completion_token_ids(seq_id),
+            #[cfg(feature = "cuda")]
+            Self::Cuda(engine) => engine.completion_token_ids(seq_id),
+            #[cfg(feature = "rocm")]
+            Self::Rocm(engine) => engine.completion_token_ids(seq_id),
+        }
+    }
+
+    pub fn prompt_token_count(&self, seq_id: usize) -> Option<usize> {
+        match self {
+            #[cfg(feature = "cpu")]
+            Self::Cpu(engine) => engine.prompt_token_count(seq_id),
+            #[cfg(feature = "cuda")]
+            Self::Cuda(engine) => engine.prompt_token_count(seq_id),
+            #[cfg(feature = "rocm")]
+            Self::Rocm(engine) => engine.prompt_token_count(seq_id),
+        }
+    }
 }
 
 fn create_progress_bar(
@@ -462,6 +557,86 @@ impl<B: Backend<IntElem = i32> + BackendMemoryKind> LLMEngineImpl<B> {
         self.model_runner.clear_sequences(&finished_ids);
 
         Ok((finished, num_tokens, generated_tokens))
+    }
+
+    fn add_formatted_request_returning_id(
+        &mut self,
+        prompt: &str,
+        sampling_params: &SamplingParams,
+    ) -> Result<usize> {
+        let encoding = self
+            .tokenizer
+            .encode(prompt, false)
+            .map_err(|e| anyhow::anyhow!("tokenization failed: {e}"))?;
+        let token_ids: Vec<u32> = encoding.get_ids().to_vec();
+        let seq = Sequence::new(token_ids, sampling_params, self.block_size);
+        let seq_id = seq.seq_id;
+        self.scheduler.add(seq);
+        Ok(seq_id)
+    }
+
+    fn step_once(&mut self) -> Result<Vec<TokenEvent>> {
+        let (seq_ids, is_prefill) = self.scheduler.schedule();
+        let seq_refs: Vec<&Sequence> = seq_ids
+            .iter()
+            .map(|id| self.scheduler.sequences.get(id).unwrap())
+            .collect();
+
+        let token_ids = self.model_runner.run(&seq_refs, is_prefill)?;
+        let all_results = self.scheduler.postprocess_all(&seq_ids, &token_ids);
+
+        let mut events = Vec::with_capacity(all_results.len());
+        let mut finished_ids = Vec::new();
+
+        for (seq_id, token_id, is_finished) in all_results {
+            let finish_reason = if is_finished {
+                let seq = self.scheduler.sequences.get(&seq_id).unwrap();
+                if seq.num_completion_tokens() >= seq.max_tokens {
+                    Some(FinishReason::Length)
+                } else {
+                    Some(FinishReason::Stop)
+                }
+            } else {
+                None
+            };
+
+            events.push(TokenEvent {
+                seq_id,
+                token_id,
+                is_finished,
+                finish_reason,
+            });
+
+            if is_finished {
+                finished_ids.push(seq_id);
+            }
+        }
+
+        self.model_runner.clear_sequences(&finished_ids);
+
+        Ok(events)
+    }
+
+    fn decode_tokens(&self, token_ids: &[u32]) -> String {
+        self.tokenizer.decode(token_ids, true).unwrap_or_default()
+    }
+
+    fn has_pending(&self) -> bool {
+        !self.scheduler.is_finished()
+    }
+
+    fn completion_token_ids(&self, seq_id: usize) -> Option<Vec<u32>> {
+        self.scheduler
+            .sequences
+            .get(&seq_id)
+            .map(|seq| seq.completion_token_ids().to_vec())
+    }
+
+    fn prompt_token_count(&self, seq_id: usize) -> Option<usize> {
+        self.scheduler
+            .sequences
+            .get(&seq_id)
+            .map(|seq| seq.num_prompt_tokens)
     }
 
     fn generate_with_stats(
