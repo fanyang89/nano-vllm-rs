@@ -12,3 +12,22 @@ pub type RocmBackend = burn_rocm::Rocm<half::bf16, i32, u8>;
 pub trait NanoBackend: Backend<IntElem = i32> {}
 
 impl<B> NanoBackend for B where B: Backend<IntElem = i32> {}
+
+pub trait BackendMemoryKind {
+    const IS_CUDA: bool;
+}
+
+#[cfg(feature = "cpu")]
+impl BackendMemoryKind for CpuBackend {
+    const IS_CUDA: bool = false;
+}
+
+#[cfg(feature = "cuda")]
+impl BackendMemoryKind for CudaBackend {
+    const IS_CUDA: bool = true;
+}
+
+#[cfg(feature = "rocm")]
+impl BackendMemoryKind for RocmBackend {
+    const IS_CUDA: bool = false;
+}

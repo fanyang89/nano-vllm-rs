@@ -37,72 +37,67 @@ tasks:
 
   run:
     desc: Run inference on CPU, CUDA, or ROCm
-    vars:
-      MODEL: ./models/Qwen3-0.6B
-      PROMPT: "Hello"
-      DEVICE: cpu
-      CUDA_TARGET_DIR: target/cuda
-      HIP_PATH: /opt/rocm-7.2.0
-      HIPSIM_DIR: /tmp/hipshim
-      ROCM_TARGET_DIR: target/rocm
-      GREEDY_FLAG: ""
     cmds:
       - |
-        if [ "{{.DEVICE}}" = "cuda" ]; then
-          CARGO_TARGET_DIR="{{.CUDA_TARGET_DIR}}" \
-          cargo run --release --features cuda -- run --model {{.MODEL}} --device cuda --prompt "{{.PROMPT}}" {{.GREEDY_FLAG}}
-        elif [ "{{.DEVICE}}" = "rocm" ]; then
-          task rocm-setup HIP_PATH="{{.HIP_PATH}}" HIPSIM_DIR="{{.HIPSIM_DIR}}"
-          HIP_PATH="{{.HIP_PATH}}" \
-          CARGO_TARGET_DIR="{{.ROCM_TARGET_DIR}}" \
-          PATH="{{.HIPSIM_DIR}}:$PATH" \
-          cargo run --release --features rocm -- run --model {{.MODEL}} --device rocm --prompt "{{.PROMPT}}" {{.GREEDY_FLAG}}
+        if [ "{{default "cpu" .DEVICE}}" = "cuda" ]; then
+          NANO_VLLM_MAX_NUM_SEQS="{{default "8" .MAX_NUM_SEQS}}" \
+          NANO_VLLM_MAX_MODEL_LEN="{{default "128" .MAX_MODEL_LEN}}" \
+          CUDA_HOME="{{default "/usr/local/cuda-13.2" .CUDA_HOME}}" \
+          CUDA_PATH="{{default "/usr/local/cuda-13.2" .CUDA_HOME}}" \
+          LD_LIBRARY_PATH="{{default "/usr/local/cuda-13.2" .CUDA_HOME}}/targets/x86_64-linux/lib:{{default "/usr/local/cuda-13.2" .CUDA_HOME}}/lib64:${LD_LIBRARY_PATH:-}" \
+          PATH="{{default "/usr/local/cuda-13.2" .CUDA_HOME}}/bin:$PATH" \
+          CARGO_TARGET_DIR="{{default "target/cuda" .CUDA_TARGET_DIR}}" \
+          cargo run --release --no-default-features --features cuda -- run --model {{default "./models/Qwen3-0.6B" .MODEL}} --device cuda --prompt "{{default "Hello" .PROMPT}}" {{.GREEDY_FLAG}}
+        elif [ "{{default "cpu" .DEVICE}}" = "rocm" ]; then
+          task rocm-setup HIP_PATH="{{default "/opt/rocm-7.2.0" .HIP_PATH}}" HIPSIM_DIR="{{default "/tmp/hipshim" .HIPSIM_DIR}}"
+          HIP_PATH="{{default "/opt/rocm-7.2.0" .HIP_PATH}}" \
+          NANO_VLLM_MAX_NUM_SEQS="{{default "8" .MAX_NUM_SEQS}}" \
+          NANO_VLLM_MAX_MODEL_LEN="{{default "128" .MAX_MODEL_LEN}}" \
+          CARGO_TARGET_DIR="{{default "target/rocm" .ROCM_TARGET_DIR}}" \
+          PATH="{{default "/tmp/hipshim" .HIPSIM_DIR}}:$PATH" \
+          cargo run --release --no-default-features --features rocm -- run --model {{default "./models/Qwen3-0.6B" .MODEL}} --device rocm --prompt "{{default "Hello" .PROMPT}}" {{.GREEDY_FLAG}}
         else
-          cargo run --release -- run --model {{.MODEL}} --device cpu --prompt "{{.PROMPT}}" {{.GREEDY_FLAG}}
+          cargo run --release -- run --model {{default "./models/Qwen3-0.6B" .MODEL}} --device cpu --prompt "{{default "Hello" .PROMPT}}" {{.GREEDY_FLAG}}
         fi
 
   bench-rocm-base:
     internal: true
-    vars:
-      MODEL: ./models/Qwen3-0.6B
-      SEED: "0"
-      QUIET_FLAG: --quiet
-      HIP_PATH: /opt/rocm-7.2.0
-      HIPSIM_DIR: /tmp/hipshim
-      ROCM_TARGET_DIR: target/rocm
     cmds:
       - task: rocm-setup
         vars:
-          HIP_PATH: "{{.HIP_PATH}}"
-          HIPSIM_DIR: "{{.HIPSIM_DIR}}"
+          HIP_PATH: '{{default "/opt/rocm-7.2.0" .HIP_PATH}}'
+          HIPSIM_DIR: '{{default "/tmp/hipshim" .HIPSIM_DIR}}'
       - >
-        HIP_PATH="{{.HIP_PATH}}"
-        CARGO_TARGET_DIR="{{.ROCM_TARGET_DIR}}"
-        PATH="{{.HIPSIM_DIR}}:$PATH"
-        cargo run --release --features rocm --
-        bench --model {{.MODEL}} --device rocm
+        HIP_PATH="{{default "/opt/rocm-7.2.0" .HIP_PATH}}"
+        NANO_VLLM_MAX_NUM_SEQS={{default "64" .NUM_SEQS}}
+        NANO_VLLM_MAX_MODEL_LEN={{default "512" .MAX_MODEL_LEN}}
+        CARGO_TARGET_DIR="{{default "target/rocm" .ROCM_TARGET_DIR}}"
+        PATH="{{default "/tmp/hipshim" .HIPSIM_DIR}}:$PATH"
+        cargo run --release --no-default-features --features rocm --
+        bench --model {{default "./models/Qwen3-0.6B" .MODEL}} --device rocm
         --num-seqs {{default "64" .NUM_SEQS}}
         --max-input-len {{default "256" .MAX_INPUT_LEN}}
         --max-output-len {{default "256" .MAX_OUTPUT_LEN}}
-        --warmup {{default "1" .WARMUP}} --iters {{default "1" .ITERS}} --seed {{.SEED}}
+        --warmup {{default "1" .WARMUP}} --iters {{default "1" .ITERS}} --seed {{default "0" .SEED}}
         {{default "--quiet" .QUIET_FLAG}}
 
   bench-cuda-base:
     internal: true
-    vars:
-      MODEL: ./models/Qwen3-0.6B
-      SEED: "0"
-      QUIET_FLAG: --quiet
-      CUDA_TARGET_DIR: target/cuda
     cmds:
       - >
-        CARGO_TARGET_DIR="{{.CUDA_TARGET_DIR}}"
-        cargo run --release --features cuda --
-        bench --model {{.MODEL}} --device cuda
+        NANO_VLLM_MAX_NUM_SEQS={{default "64" .NUM_SEQS}}
+        NANO_VLLM_MAX_MODEL_LEN={{default "512" .MAX_MODEL_LEN}}
+        CUDA_HOME="{{default "/usr/local/cuda-13.2" .CUDA_HOME}}"
+        CUDA_PATH="{{default "/usr/local/cuda-13.2" .CUDA_HOME}}"
+        LD_LIBRARY_PATH="{{default "/usr/local/cuda-13.2" .CUDA_HOME}}/targets/x86_64-linux/lib:{{default "/usr/local/cuda-13.2" .CUDA_HOME}}/lib64:${LD_LIBRARY_PATH:-}"
+        PATH="{{default "/usr/local/cuda-13.2" .CUDA_HOME}}/bin:$PATH"
+        CARGO_TARGET_DIR="{{default "target/cuda" .CUDA_TARGET_DIR}}"
+        cargo run --release --no-default-features --features cuda --
+        bench --model {{default "./models/Qwen3-0.6B" .MODEL}} --device cuda
         --num-seqs {{default "64" .NUM_SEQS}}
         --max-input-len {{default "256" .MAX_INPUT_LEN}}
         --max-output-len {{default "256" .MAX_OUTPUT_LEN}}
-        --warmup {{default "1" .WARMUP}} --iters {{default "1" .ITERS}} --seed {{.SEED}}
+        --warmup {{default "1" .WARMUP}} --iters {{default "1" .ITERS}} --seed {{default "0" .SEED}}
         {{default "--quiet" .QUIET_FLAG}}
 
   bench-cuda-fast:
@@ -110,7 +105,13 @@ tasks:
     cmds:
       - task: bench-cuda-base
         vars:
+          MODEL: '{{default "./models/Qwen3-0.6B" .MODEL}}'
+          SEED: '{{default "0" .SEED}}'
+          QUIET_FLAG: '{{default "--quiet" .QUIET_FLAG}}'
+          CUDA_HOME: '{{default "/usr/local/cuda-13.2" .CUDA_HOME}}'
+          CUDA_TARGET_DIR: '{{default "target/cuda" .CUDA_TARGET_DIR}}'
           NUM_SEQS: "8"
+          MAX_MODEL_LEN: "128"
           MAX_INPUT_LEN: "64"
           MAX_OUTPUT_LEN: "64"
           WARMUP: "0"
@@ -120,15 +121,33 @@ tasks:
     desc: Run normal Python-compatible CUDA benchmark
     cmds:
       - task: bench-cuda-base
+        vars:
+          MODEL: '{{default "./models/Qwen3-0.6B" .MODEL}}'
+          SEED: '{{default "0" .SEED}}'
+          QUIET_FLAG: '{{default "--quiet" .QUIET_FLAG}}'
+          CUDA_HOME: '{{default "/usr/local/cuda-13.2" .CUDA_HOME}}'
+          CUDA_TARGET_DIR: '{{default "target/cuda" .CUDA_TARGET_DIR}}'
+          NUM_SEQS: '{{default "64" .NUM_SEQS}}'
+          MAX_MODEL_LEN: '{{default "512" .MAX_MODEL_LEN}}'
+          MAX_INPUT_LEN: '{{default "256" .MAX_INPUT_LEN}}'
+          MAX_OUTPUT_LEN: '{{default "256" .MAX_OUTPUT_LEN}}'
+          WARMUP: '{{default "1" .WARMUP}}'
+          ITERS: '{{default "1" .ITERS}}'
 
   bench-cuda-heavy:
-    desc: Run heavy Python-compatible CUDA benchmark
+    desc: Run heavier 8GB-friendly CUDA benchmark
     cmds:
       - task: bench-cuda-base
         vars:
-          NUM_SEQS: "256"
-          MAX_INPUT_LEN: "1024"
-          MAX_OUTPUT_LEN: "1024"
+          MODEL: '{{default "./models/Qwen3-0.6B" .MODEL}}'
+          SEED: '{{default "0" .SEED}}'
+          QUIET_FLAG: '{{default "--quiet" .QUIET_FLAG}}'
+          CUDA_HOME: '{{default "/usr/local/cuda-13.2" .CUDA_HOME}}'
+          CUDA_TARGET_DIR: '{{default "target/cuda" .CUDA_TARGET_DIR}}'
+          NUM_SEQS: "32"
+          MAX_MODEL_LEN: "1024"
+          MAX_INPUT_LEN: "512"
+          MAX_OUTPUT_LEN: "512"
           WARMUP: "1"
           ITERS: "3"
 
@@ -137,7 +156,14 @@ tasks:
     cmds:
       - task: bench-rocm-base
         vars:
+          MODEL: '{{default "./models/Qwen3-0.6B" .MODEL}}'
+          SEED: '{{default "0" .SEED}}'
+          QUIET_FLAG: '{{default "--quiet" .QUIET_FLAG}}'
+          HIP_PATH: '{{default "/opt/rocm-7.2.0" .HIP_PATH}}'
+          HIPSIM_DIR: '{{default "/tmp/hipshim" .HIPSIM_DIR}}'
+          ROCM_TARGET_DIR: '{{default "target/rocm" .ROCM_TARGET_DIR}}'
           NUM_SEQS: "8"
+          MAX_MODEL_LEN: "128"
           MAX_INPUT_LEN: "64"
           MAX_OUTPUT_LEN: "64"
           WARMUP: "0"
@@ -147,14 +173,34 @@ tasks:
     desc: Run normal Python-compatible ROCm benchmark
     cmds:
       - task: bench-rocm-base
+        vars:
+          MODEL: '{{default "./models/Qwen3-0.6B" .MODEL}}'
+          SEED: '{{default "0" .SEED}}'
+          QUIET_FLAG: '{{default "--quiet" .QUIET_FLAG}}'
+          HIP_PATH: '{{default "/opt/rocm-7.2.0" .HIP_PATH}}'
+          HIPSIM_DIR: '{{default "/tmp/hipshim" .HIPSIM_DIR}}'
+          ROCM_TARGET_DIR: '{{default "target/rocm" .ROCM_TARGET_DIR}}'
+          NUM_SEQS: '{{default "64" .NUM_SEQS}}'
+          MAX_MODEL_LEN: '{{default "512" .MAX_MODEL_LEN}}'
+          MAX_INPUT_LEN: '{{default "256" .MAX_INPUT_LEN}}'
+          MAX_OUTPUT_LEN: '{{default "256" .MAX_OUTPUT_LEN}}'
+          WARMUP: '{{default "1" .WARMUP}}'
+          ITERS: '{{default "1" .ITERS}}'
 
   bench-rocm-heavy:
-    desc: Run heavy Python-compatible ROCm benchmark
+    desc: Run heavier 8GB-friendly ROCm benchmark
     cmds:
       - task: bench-rocm-base
         vars:
-          NUM_SEQS: "256"
-          MAX_INPUT_LEN: "1024"
-          MAX_OUTPUT_LEN: "1024"
+          MODEL: '{{default "./models/Qwen3-0.6B" .MODEL}}'
+          SEED: '{{default "0" .SEED}}'
+          QUIET_FLAG: '{{default "--quiet" .QUIET_FLAG}}'
+          HIP_PATH: '{{default "/opt/rocm-7.2.0" .HIP_PATH}}'
+          HIPSIM_DIR: '{{default "/tmp/hipshim" .HIPSIM_DIR}}'
+          ROCM_TARGET_DIR: '{{default "target/rocm" .ROCM_TARGET_DIR}}'
+          NUM_SEQS: "32"
+          MAX_MODEL_LEN: "1024"
+          MAX_INPUT_LEN: "512"
+          MAX_OUTPUT_LEN: "512"
           WARMUP: "1"
           ITERS: "3"

@@ -74,19 +74,35 @@ impl EngineConfig {
     pub fn new(model_path: PathBuf, model_config: &ModelConfig) -> Result<Self> {
         ensure!(model_path.is_dir(), "model path must be a directory");
 
-        let max_model_len = 4096.min(model_config.max_position_embeddings);
+        let max_model_len = env_usize(
+            "NANO_VLLM_MAX_MODEL_LEN",
+            4096.min(model_config.max_position_embeddings),
+        )?;
 
         let config = Self {
             model_path,
-            max_num_batched_tokens: 16384,
-            max_num_seqs: 512,
+            max_num_batched_tokens: env_usize("NANO_VLLM_MAX_BATCHED_TOKENS", 16384)?,
+            max_num_seqs: env_usize("NANO_VLLM_MAX_NUM_SEQS", 512)?,
             max_model_len,
-            gpu_memory_utilization: 0.9,
-            kvcache_block_size: 256,
+            gpu_memory_utilization: env_f64("NANO_VLLM_GPU_MEMORY_UTILIZATION", 0.9)?,
+            kvcache_block_size: env_usize("NANO_VLLM_KVCACHE_BLOCK_SIZE", 256)?,
             num_kvcache_blocks: 0, // computed later by model_runner
             eos_token_id: 0,       // set after tokenizer load
         };
 
+        ensure!(
+            config.max_model_len <= model_config.max_position_embeddings,
+            "max_model_len must be <= model max_position_embeddings"
+        );
+        ensure!(config.max_num_seqs > 0, "max_num_seqs must be > 0");
+        ensure!(
+            config.gpu_memory_utilization > 0.0 && config.gpu_memory_utilization <= 1.0,
+            "gpu_memory_utilization must be in (0, 1]"
+        );
+        ensure!(
+            config.kvcache_block_size > 0,
+            "kvcache_block_size must be > 0"
+        );
         ensure!(
             config.max_num_batched_tokens >= config.max_model_len,
             "max_num_batched_tokens must >= max_model_len"
@@ -97,5 +113,25 @@ impl EngineConfig {
         );
 
         Ok(config)
+    }
+}
+
+fn env_usize(name: &str, default: usize) -> Result<usize> {
+    match std::env::var(name) {
+        Ok(value) => value
+            .parse::<usize>()
+            .map_err(|err| anyhow::anyhow!("invalid {name}={value:?}: {err}")),
+        Err(std::env::VarError::NotPresent) => Ok(default),
+        Err(err) => Err(anyhow::anyhow!("invalid {name}: {err}")),
+    }
+}
+
+fn env_f64(name: &str, default: f64) -> Result<f64> {
+    match std::env::var(name) {
+        Ok(value) => value
+            .parse::<f64>()
+            .map_err(|err| anyhow::anyhow!("invalid {name}={value:?}: {err}")),
+        Err(std::env::VarError::NotPresent) => Ok(default),
+        Err(err) => Err(anyhow::anyhow!("invalid {name}: {err}")),
     }
 }

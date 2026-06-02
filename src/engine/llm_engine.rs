@@ -6,6 +6,7 @@ use burn::tensor::backend::Backend;
 use indicatif::{ProgressBar, ProgressStyle};
 use serde::Deserialize;
 
+use crate::backend::BackendMemoryKind;
 #[cfg(feature = "cpu")]
 use crate::backend::CpuBackend;
 #[cfg(feature = "cuda")]
@@ -68,7 +69,7 @@ pub enum LLMEngine {
     Rocm(LLMEngineImpl<RocmBackend>),
 }
 
-pub struct LLMEngineImpl<B: Backend<IntElem = i32>> {
+pub struct LLMEngineImpl<B: Backend<IntElem = i32> + BackendMemoryKind> {
     tokenizer: tokenizers::Tokenizer,
     scheduler: Scheduler,
     model_runner: ModelRunner<B>,
@@ -350,7 +351,7 @@ fn update_progress_message(pb: &ProgressBar, progress: &ProgressConfig, stats: &
     ));
 }
 
-impl<B: Backend<IntElem = i32>> LLMEngineImpl<B> {
+impl<B: Backend<IntElem = i32> + BackendMemoryKind> LLMEngineImpl<B> {
     fn new(model_path: &str, device: B::Device) -> Result<Self> {
         let model_path = std::path::PathBuf::from(model_path);
         let model_config = ModelConfig::from_dir(&model_path)?;

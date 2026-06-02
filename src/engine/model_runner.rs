@@ -1,6 +1,7 @@
 use anyhow::Result;
 use burn::tensor::{Int, Tensor, TensorData, backend::Backend};
 
+use crate::backend::BackendMemoryKind;
 use crate::config::{EngineConfig, ModelConfig};
 use crate::engine::kv_cache::KvCache;
 use crate::engine::sequence::Sequence;
@@ -9,19 +10,24 @@ use crate::model::qwen3::Qwen3ForCausalLM;
 use crate::utils::context::AttentionContext;
 use crate::utils::profiler::{self, Scope};
 
-pub struct ModelRunner<B: Backend<IntElem = i32>> {
+pub struct ModelRunner<B: Backend<IntElem = i32> + BackendMemoryKind> {
     model: Qwen3ForCausalLM<B>,
     kv_caches: Vec<KvCache<B>>,
     block_size: usize,
     device: B::Device,
 }
 
-impl<B: Backend<IntElem = i32>> ModelRunner<B> {
+impl<B: Backend<IntElem = i32> + BackendMemoryKind> ModelRunner<B> {
     pub fn new(
         engine_config: &mut EngineConfig,
         model_config: &ModelConfig,
         device: B::Device,
     ) -> Result<Self> {
+        guard_cuda_runtime_compatibility::<B>()?;
+        auto_tune_cuda_memory_plan::<B>(engine_config, model_config)?;
+        guard_cuda_memory_plan::<B>(engine_config, model_config)?;
+        log_engine_config::<B>(engine_config, model_config);
+
         let model_path = &engine_config.model_path;
         let model = Qwen3ForCausalLM::<B>::new(model_config, model_path, &device)?;
 
@@ -276,4 +282,306 @@ impl<B: Backend<IntElem = i32>> ModelRunner<B> {
             }
         }
     }
+}
+
+#[cfg(feature = "cuda")]
+fn planned_kv_blocks(engine_config: &EngineConfig) -> usize {
+    let max_blocks_per_seq = engine_config
+        .max_model_len
+        .div_ceil(engine_config.kvcache_block_size);
+    (max_blocks_per_seq * engine_config.max_num_seqs).min(1024)
+}
+
+#[cfg(feature = "cuda")]
+fn estimate_kv_cache_bytes_for_blocks<B: Backend>(
+    num_blocks: usize,
+    engine_config: &EngineConfig,
+    model_config: &ModelConfig,
+) -> u128 {
+    let slots = num_blocks as u128 * engine_config.kvcache_block_size as u128;
+    let elems_per_cache =
+        slots * model_config.num_key_value_heads as u128 * model_config.head_dim() as u128;
+    let bytes_per_elem = std::mem::size_of::<B::FloatElem>() as u128;
+
+    elems_per_cache * bytes_per_elem * 2 * model_config.num_hidden_layers as u128
+}
+
+#[cfg(feature = "cuda")]
+fn estimate_kv_cache_bytes<B: Backend>(
+    engine_config: &EngineConfig,
+    model_config: &ModelConfig,
+) -> u128 {
+    estimate_kv_cache_bytes_for_blocks::<B>(
+        planned_kv_blocks(engine_config),
+        engine_config,
+        model_config,
+    )
+}
+
+#[cfg(feature = "cuda")]
+fn estimate_model_weight_bytes<B: Backend>(model_config: &ModelConfig) -> u128 {
+    let hidden = model_config.hidden_size as u128;
+    let head_dim = model_config.head_dim() as u128;
+    let q_size = model_config.num_attention_heads as u128 * head_dim;
+    let kv_size = model_config.num_key_value_heads as u128 * head_dim;
+    let intermediate = model_config.intermediate_size as u128;
+    let bytes_per_elem = std::mem::size_of::<B::FloatElem>() as u128;
+
+    let embeddings = model_config.vocab_size as u128 * hidden;
+    let lm_head = model_config.vocab_size as u128 * hidden;
+    let layer_weights = (q_size + kv_size + kv_size) * hidden
+        + hidden * hidden
+        + 2 * intermediate * hidden
+        + intermediate * hidden
+        + 2 * hidden
+        + if model_config.attention_bias {
+            0
+        } else {
+            2 * head_dim
+        };
+    let final_norm = hidden;
+
+    (embeddings + lm_head + layer_weights * model_config.num_hidden_layers as u128 + final_norm)
+        * bytes_per_elem
+}
+
+#[cfg(feature = "cuda")]
+fn format_gib(bytes: u128) -> String {
+    format!("{:.2} GiB", bytes as f64 / 1024.0 / 1024.0 / 1024.0)
+}
+
+#[cfg(feature = "cuda")]
+fn format_cuda_version(version: i32) -> String {
+    let major = version / 1000;
+    let minor = version % 1000 / 10;
+    format!("{major}.{minor}")
+}
+
+#[cfg(feature = "cuda")]
+fn cuda_memory_reserve_bytes() -> Result<u128> {
+    let reserve_gib = match std::env::var("NANO_VLLM_CUDA_MEMORY_RESERVE_GIB") {
+        Ok(value) => value.parse::<f64>().map_err(|err| {
+            anyhow::anyhow!("invalid NANO_VLLM_CUDA_MEMORY_RESERVE_GIB={value:?}: {err}")
+        })?,
+        Err(std::env::VarError::NotPresent) => 2.0,
+        Err(err) => {
+            return Err(anyhow::anyhow!(
+                "invalid NANO_VLLM_CUDA_MEMORY_RESERVE_GIB: {err}"
+            ));
+        }
+    };
+
+    anyhow::ensure!(
+        reserve_gib >= 0.0,
+        "NANO_VLLM_CUDA_MEMORY_RESERVE_GIB must be >= 0"
+    );
+
+    Ok((reserve_gib * 1024.0 * 1024.0 * 1024.0) as u128)
+}
+
+#[cfg(feature = "cuda")]
+fn guard_cuda_runtime_compatibility<B: BackendMemoryKind>() -> Result<()> {
+    if !B::IS_CUDA {
+        return Ok(());
+    }
+    if std::env::var_os("NANO_VLLM_SKIP_CUDA_VERSION_GUARD").is_some() {
+        return Ok(());
+    }
+
+    let runtime_version = cudarc::runtime::result::version::get_runtime_version()
+        .map_err(|err| anyhow::anyhow!("failed to query CUDA runtime version: {err:?}"))?;
+    let driver_version = cudarc::runtime::result::version::get_driver_version()
+        .map_err(|err| anyhow::anyhow!("failed to query CUDA driver version: {err:?}"))?;
+
+    anyhow::ensure!(
+        runtime_version <= driver_version,
+        "CUDA version guard: runtime {} is newer than driver-supported CUDA {}. \
+         This commonly causes CUDA_ERROR_UNSUPPORTED_PTX_VERSION when NVRTC compiles kernels. \
+         Install/switch to a CUDA toolkit no newer than the driver supports, or upgrade the NVIDIA driver. \
+         Set NANO_VLLM_SKIP_CUDA_VERSION_GUARD=1 to bypass this guard.",
+        format_cuda_version(runtime_version),
+        format_cuda_version(driver_version),
+    );
+
+    Ok(())
+}
+
+#[cfg(feature = "cuda")]
+fn env_is_set(name: &str) -> bool {
+    std::env::var_os(name).is_some()
+}
+
+#[cfg(feature = "cuda")]
+fn auto_tune_cuda_memory_plan<B: Backend + BackendMemoryKind>(
+    engine_config: &mut EngineConfig,
+    model_config: &ModelConfig,
+) -> Result<()> {
+    if !B::IS_CUDA || env_is_set("NANO_VLLM_DISABLE_CUDA_AUTOTUNE") {
+        return Ok(());
+    }
+
+    let max_model_len_is_explicit = env_is_set("NANO_VLLM_MAX_MODEL_LEN");
+
+    let (free, _total) = cudarc::runtime::result::get_mem_info()
+        .map_err(|err| anyhow::anyhow!("failed to query CUDA memory: {err:?}"))?;
+    let reserve = cuda_memory_reserve_bytes()?;
+    let usable = (free as f64 * engine_config.gpu_memory_utilization) as u128;
+    let memory_budget = usable.saturating_sub(reserve);
+    let model_bytes = estimate_model_weight_bytes::<B>(model_config);
+    let kv_budget = memory_budget.saturating_sub(model_bytes);
+    let bytes_per_block = estimate_kv_cache_bytes_for_blocks::<B>(1, engine_config, model_config);
+    if bytes_per_block == 0 || kv_budget == 0 {
+        return Ok(());
+    }
+
+    let max_blocks_by_memory = (kv_budget / bytes_per_block).max(1) as usize;
+    let original_max_num_seqs = engine_config.max_num_seqs;
+    let original_max_model_len = engine_config.max_model_len;
+
+    if planned_kv_blocks(engine_config) <= max_blocks_by_memory {
+        return Ok(());
+    }
+
+    let blocks_per_seq = engine_config
+        .max_model_len
+        .div_ceil(engine_config.kvcache_block_size)
+        .max(1);
+    engine_config.max_num_seqs = (max_blocks_by_memory / blocks_per_seq)
+        .max(1)
+        .min(engine_config.max_num_seqs);
+
+    if planned_kv_blocks(engine_config) > max_blocks_by_memory && !max_model_len_is_explicit {
+        let blocks_per_seq = (max_blocks_by_memory / engine_config.max_num_seqs)
+            .max(1)
+            .min(
+                engine_config
+                    .max_model_len
+                    .div_ceil(engine_config.kvcache_block_size),
+            );
+        engine_config.max_model_len = blocks_per_seq * engine_config.kvcache_block_size;
+    }
+
+    if planned_kv_blocks(engine_config) > max_blocks_by_memory {
+        let blocks_per_seq = engine_config
+            .max_model_len
+            .div_ceil(engine_config.kvcache_block_size)
+            .max(1);
+        engine_config.max_num_seqs = (max_blocks_by_memory / blocks_per_seq).max(1);
+    }
+
+    if engine_config.max_num_seqs != original_max_num_seqs
+        || engine_config.max_model_len != original_max_model_len
+    {
+        eprintln!(
+            "CUDA autotune: max_num_seqs {} -> {}, max_model_len {} -> {} (usable {}, model {}, KV budget {}).",
+            original_max_num_seqs,
+            engine_config.max_num_seqs,
+            original_max_model_len,
+            engine_config.max_model_len,
+            format_gib(memory_budget),
+            format_gib(model_bytes),
+            format_gib(kv_budget),
+        );
+    }
+
+    Ok(())
+}
+
+#[cfg(feature = "cuda")]
+fn log_engine_config<B: Backend + BackendMemoryKind>(
+    engine_config: &EngineConfig,
+    model_config: &ModelConfig,
+) {
+    if B::IS_CUDA {
+        eprintln!(
+            "Engine config: backend=cuda, max_num_seqs={}, max_model_len={}, max_num_batched_tokens={}, kv_block_size={}, kv_blocks={}, estimated_kv_cache={}, estimated_model_weights={}, gpu_memory_utilization={:.2}",
+            engine_config.max_num_seqs,
+            engine_config.max_model_len,
+            engine_config.max_num_batched_tokens,
+            engine_config.kvcache_block_size,
+            planned_kv_blocks(engine_config),
+            format_gib(estimate_kv_cache_bytes::<B>(engine_config, model_config)),
+            format_gib(estimate_model_weight_bytes::<B>(model_config)),
+            engine_config.gpu_memory_utilization,
+        );
+    }
+}
+
+#[cfg(feature = "cuda")]
+fn guard_cuda_memory_plan<B: Backend + BackendMemoryKind>(
+    engine_config: &EngineConfig,
+    model_config: &ModelConfig,
+) -> Result<()> {
+    if !B::IS_CUDA {
+        return Ok(());
+    }
+    if std::env::var_os("NANO_VLLM_SKIP_CUDA_MEMORY_GUARD").is_some() {
+        return Ok(());
+    }
+
+    let (free, total) = cudarc::runtime::result::get_mem_info()
+        .map_err(|err| anyhow::anyhow!("failed to query CUDA memory: {err:?}"))?;
+    let kv_bytes = estimate_kv_cache_bytes::<B>(engine_config, model_config);
+    let model_bytes = estimate_model_weight_bytes::<B>(model_config);
+    let required = kv_bytes + model_bytes;
+    let reserve = cuda_memory_reserve_bytes()?;
+    let usable = (free as f64 * engine_config.gpu_memory_utilization) as u128;
+    let memory_budget = usable.saturating_sub(reserve);
+
+    anyhow::ensure!(
+        required <= memory_budget,
+        "CUDA memory guard: estimated allocation {} exceeds usable free memory {} \
+         (free {}, total {}, utilization {:.2}, reserve {}). KV cache estimate is {} for {} layers, {} blocks, block_size {}, max_num_seqs {}, max_model_len {}. \
+         Reduce NANO_VLLM_MAX_NUM_SEQS/NANO_VLLM_MAX_MODEL_LEN or use a GPU with more memory. \
+         Set NANO_VLLM_SKIP_CUDA_MEMORY_GUARD=1 to bypass this guard.",
+        format_gib(required),
+        format_gib(memory_budget),
+        format_gib(free as u128),
+        format_gib(total as u128),
+        engine_config.gpu_memory_utilization,
+        format_gib(reserve),
+        format_gib(kv_bytes),
+        model_config.num_hidden_layers,
+        planned_kv_blocks(engine_config),
+        engine_config.kvcache_block_size,
+        engine_config.max_num_seqs,
+        engine_config.max_model_len,
+    );
+
+    Ok(())
+}
+
+#[cfg(not(feature = "cuda"))]
+fn auto_tune_cuda_memory_plan<B: Backend + BackendMemoryKind>(
+    _engine_config: &mut EngineConfig,
+    _model_config: &ModelConfig,
+) -> Result<()> {
+    Ok(())
+}
+
+#[cfg(not(feature = "cuda"))]
+fn log_engine_config<B: Backend + BackendMemoryKind>(
+    engine_config: &EngineConfig,
+    _model_config: &ModelConfig,
+) {
+    eprintln!(
+        "Engine config: max_num_seqs={}, max_model_len={}, max_num_batched_tokens={}, kv_block_size={}",
+        engine_config.max_num_seqs,
+        engine_config.max_model_len,
+        engine_config.max_num_batched_tokens,
+        engine_config.kvcache_block_size,
+    );
+}
+
+#[cfg(not(feature = "cuda"))]
+fn guard_cuda_runtime_compatibility<B: BackendMemoryKind>() -> Result<()> {
+    Ok(())
+}
+
+#[cfg(not(feature = "cuda"))]
+fn guard_cuda_memory_plan<B: Backend + BackendMemoryKind>(
+    _engine_config: &EngineConfig,
+    _model_config: &ModelConfig,
+) -> Result<()> {
+    Ok(())
 }

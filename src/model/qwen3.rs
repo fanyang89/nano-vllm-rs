@@ -425,10 +425,9 @@ fn tensor_from_view_1d<B: Backend>(
         "expected rank-1 tensor, got shape {shape:?}"
     );
     let data = view_to_f32_vec(view)?;
-    Ok(Tensor::<B, 1>::from_data_dtype(
+    Ok(Tensor::<B, 1>::from_data(
         TensorData::new(data, [shape[0]]),
-        device,
-        <B::FloatElem as Element>::dtype(),
+        (device, <B::FloatElem as Element>::dtype()),
     ))
 }
 
@@ -472,10 +471,9 @@ fn tensor2_from_f32_data<B: Backend>(
     shape: [usize; 2],
     device: &B::Device,
 ) -> Result<Tensor<B, 2>> {
-    Ok(Tensor::<B, 2>::from_data_dtype(
+    Ok(Tensor::<B, 2>::from_data(
         TensorData::new(data, shape),
-        device,
-        <B::FloatElem as Element>::dtype(),
+        (device, <B::FloatElem as Element>::dtype()),
     ))
 }
 
