@@ -358,11 +358,20 @@ impl<B: Backend<IntElem = i32> + BackendMemoryKind> LLMEngineImpl<B> {
         let mut engine_config = EngineConfig::new(model_path.clone(), &model_config)?;
         let model_runner = ModelRunner::<B>::new(&mut engine_config, &model_config, device)?;
 
-        let tokenizer_path = model_path.join("tokenizer.json");
+        let model_dir = if model_path.is_dir() {
+            model_path.as_path()
+        } else {
+            model_path
+                .parent()
+                .unwrap_or_else(|| std::path::Path::new("."))
+        };
+        let tokenizer_path = std::env::var_os("NANO_VLLM_TOKENIZER_PATH")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| model_dir.join("tokenizer.json"));
         let tokenizer = tokenizers::Tokenizer::from_file(&tokenizer_path)
             .map_err(|e| anyhow::anyhow!("failed to load tokenizer: {e}"))?;
 
-        let generation_config_path = model_path.join("generation_config.json");
+        let generation_config_path = model_dir.join("generation_config.json");
         if let Ok(content) = std::fs::read_to_string(&generation_config_path) {
             if let Ok(gen_cfg) = serde_json::from_str::<GenerationConfig>(&content) {
                 match gen_cfg.eos_token_id {

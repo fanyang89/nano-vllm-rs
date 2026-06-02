@@ -1,6 +1,8 @@
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
+
+use crate::gguf::GgufFile;
 
 /// Model architecture config deserialized from config.json in the model directory.
 #[derive(Debug, Clone, Deserialize)]
@@ -45,10 +47,66 @@ fn default_false() -> bool {
 
 impl ModelConfig {
     pub fn from_dir(model_path: &Path) -> Result<Self> {
+        if model_path.extension().is_some_and(|ext| ext == "gguf") {
+            return Self::from_gguf(model_path);
+        }
+
         let config_path = model_path.join("config.json");
         let content = std::fs::read_to_string(&config_path)?;
         let config: Self = serde_json::from_str(&content)?;
         Ok(config)
+    }
+
+    fn from_gguf(model_path: &Path) -> Result<Self> {
+        let gguf = GgufFile::open(model_path)?;
+        let arch = gguf
+            .metadata_str("general.architecture")
+            .unwrap_or("qwen3")
+            .to_string();
+        ensure!(
+            arch == "qwen3",
+            "unsupported GGUF architecture {arch}; only qwen3 is supported"
+        );
+        let prefix = if gguf.metadata_contains("qwen3.context_length") {
+            "qwen3".to_string()
+        } else {
+            arch.clone()
+        };
+
+        let get = |suffix: &str| -> Result<usize> {
+            gguf.metadata_usize_any(&[&format!("{prefix}.{suffix}")])
+                .with_context(|| format!("missing GGUF metadata key {prefix}.{suffix}"))
+        };
+        let vocab_size = gguf
+            .metadata_str_array_len("tokenizer.ggml.tokens")
+            .context("missing GGUF tokenizer.ggml.tokens metadata")?;
+
+        let head_dim = gguf.metadata_usize_any(&[
+            &format!("{prefix}.attention.key_length"),
+            &format!("{prefix}.attention.value_length"),
+        ]);
+
+        Ok(Self {
+            model_type: Some(arch),
+            vocab_size,
+            hidden_size: get("embedding_length")?,
+            num_hidden_layers: get("block_count")?,
+            num_attention_heads: get("attention.head_count")?,
+            num_key_value_heads: get("attention.head_count_kv")?,
+            head_dim,
+            intermediate_size: get("feed_forward_length")?,
+            max_position_embeddings: get("context_length")?,
+            rms_norm_eps: gguf
+                .metadata_f64(&format!("{prefix}.attention.layer_norm_rms_epsilon"))
+                .unwrap_or_else(default_rms_norm_eps),
+            rope_theta: gguf
+                .metadata_f64(&format!("{prefix}.rope.freq_base"))
+                .unwrap_or_else(default_rope_theta),
+            tie_word_embeddings: gguf.tensor_info("output.weight").is_err(),
+            attention_bias: false,
+            bos_token_id: gguf.metadata_u32("tokenizer.ggml.bos_token_id"),
+            eos_token_id: gguf.metadata_u32("tokenizer.ggml.eos_token_id"),
+        })
     }
 
     pub fn head_dim(&self) -> usize {
@@ -72,7 +130,10 @@ pub struct EngineConfig {
 
 impl EngineConfig {
     pub fn new(model_path: PathBuf, model_config: &ModelConfig) -> Result<Self> {
-        ensure!(model_path.is_dir(), "model path must be a directory");
+        ensure!(
+            model_path.is_dir() || model_path.extension().is_some_and(|ext| ext == "gguf"),
+            "model path must be a directory or .gguf file"
+        );
 
         let max_model_len = env_usize(
             "NANO_VLLM_MAX_MODEL_LEN",
