@@ -3,6 +3,7 @@ use burn::tensor::activation::softmax;
 use burn::tensor::{backend::Backend, DType, Element, Int, Tensor};
 
 use crate::engine::kv_cache::KvCache;
+use crate::layers::rocm_decode_attention;
 use crate::utils::context::AttentionContext;
 use crate::utils::profiler::{self, Scope};
 
@@ -151,7 +152,19 @@ impl Attention {
                     kv_cache.gather_block_tensors(ctx.seq_ids[0], &block_tables[0], ctx_len)?;
                 profiler::sync_backend::<B>(kv_cache.device())?;
                 drop(_gather_scope);
-                self.single_decode_attention_blocks(q, &k_blocks, &v_blocks)?
+                if let Some(out) = rocm_decode_attention::single_decode_attention_blocks(
+                    q,
+                    &k_blocks,
+                    &v_blocks,
+                    self.num_heads,
+                    self.num_kv_heads,
+                    self.head_dim,
+                    self.scale,
+                )? {
+                    out
+                } else {
+                    self.single_decode_attention_blocks(q, &k_blocks, &v_blocks)?
+                }
             } else {
                 let _gather_scope = Scope::new("decode_gather_kv");
                 let kv_slot_indices = kv_slot_indices.expect("decode requires kv_slot_indices");
@@ -159,7 +172,19 @@ impl Attention {
                 let (k_i, v_i) = kv_cache.gather(ctx.seq_ids[0], &kv_slot_indices[0], ctx_len)?;
                 profiler::sync_backend::<B>(kv_cache.device())?;
                 drop(_gather_scope);
-                self.single_decode_attention(q, &k_i, &v_i)?
+                if let Some(out) = rocm_decode_attention::single_decode_attention(
+                    q,
+                    &k_i,
+                    &v_i,
+                    self.num_heads,
+                    self.num_kv_heads,
+                    self.head_dim,
+                    self.scale,
+                )? {
+                    out
+                } else {
+                    self.single_decode_attention(q, &k_i, &v_i)?
+                }
             };
             profiler::sync_backend::<B>(&out.device())?;
             return Ok(out);

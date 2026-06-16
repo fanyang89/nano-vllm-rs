@@ -35,6 +35,23 @@ tasks:
     cmds:
       - cargo run --release -- convert-model --model {{.MODEL}} --out {{.OUT}}
 
+  check-rocm:
+    desc: Run cargo check with ROCm shim setup
+    vars:
+      HIP_PATH: /opt/rocm-7.2.0
+      HIPSIM_DIR: /tmp/hipshim
+      ROCM_TARGET_DIR: target/rocm
+    cmds:
+      - task: rocm-setup
+        vars:
+          HIP_PATH: "{{.HIP_PATH}}"
+          HIPSIM_DIR: "{{.HIPSIM_DIR}}"
+      - >
+        HIP_PATH="{{.HIP_PATH}}"
+        CARGO_TARGET_DIR="{{.ROCM_TARGET_DIR}}"
+        PATH="{{.HIPSIM_DIR}}:$PATH"
+        cargo check --features rocm
+
   run:
     desc: Run inference on CPU, CUDA, or ROCm
     cmds:
