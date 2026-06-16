@@ -6,21 +6,23 @@ use crate::config::{EngineConfig, ModelConfig};
 use crate::engine::kv_cache::KvCache;
 use crate::engine::sequence::Sequence;
 use crate::layers::sampler;
-use crate::model::qwen3::Qwen3ForCausalLM;
+use crate::model::CausalLMModel;
+use crate::model::common::WeightRepo;
 use crate::utils::context::AttentionContext;
 use crate::utils::profiler::{self, Scope};
 
 pub struct ModelRunner<B: Backend<IntElem = i32> + BackendMemoryKind> {
-    model: Qwen3ForCausalLM<B>,
+    model: CausalLMModel<B>,
     kv_caches: Vec<KvCache<B>>,
     block_size: usize,
     device: B::Device,
 }
 
 impl<B: Backend<IntElem = i32> + BackendMemoryKind> ModelRunner<B> {
-    pub fn new(
+    pub(crate) fn new(
         engine_config: &mut EngineConfig,
         model_config: &ModelConfig,
+        repo: &dyn WeightRepo,
         device: B::Device,
     ) -> Result<Self> {
         guard_cuda_runtime_compatibility::<B>()?;
@@ -29,7 +31,7 @@ impl<B: Backend<IntElem = i32> + BackendMemoryKind> ModelRunner<B> {
         log_engine_config::<B>(engine_config, model_config);
 
         let model_path = &engine_config.model_path;
-        let model = Qwen3ForCausalLM::<B>::new(model_config, model_path, &device)?;
+        let model = CausalLMModel::<B>::from_config(model_config, model_path, repo, &device)?;
 
         let (kv_caches, num_blocks) =
             Self::allocate_kv_cache(engine_config, model_config, &model, &device)?;
@@ -46,7 +48,7 @@ impl<B: Backend<IntElem = i32> + BackendMemoryKind> ModelRunner<B> {
     fn allocate_kv_cache(
         engine_config: &EngineConfig,
         model_config: &ModelConfig,
-        model: &Qwen3ForCausalLM<B>,
+        model: &CausalLMModel<B>,
         device: &B::Device,
     ) -> Result<(Vec<KvCache<B>>, usize)> {
         let num_layers = model.num_layers();

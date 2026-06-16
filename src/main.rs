@@ -5,14 +5,14 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 use std::time::Instant;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use nano_vllm_rs::chat::{
-    ChatFormat, ChatMessage, ChatRole, render_chat_prompt, strip_think_blocks,
+    render_chat_prompt, strip_think_blocks, ChatFormat, ChatMessage, ChatRole,
 };
 use nano_vllm_rs::config::ModelConfig;
 use nano_vllm_rs::{GenerationStats, LLMEngine, ProgressConfig, RuntimeDevice, SamplingParams};
-use rand::{Rng, SeedableRng, rngs::StdRng};
+use rand::{rngs::StdRng, Rng, SeedableRng};
 use serde::Serialize;
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq, ValueEnum)]
@@ -43,7 +43,7 @@ struct Cli {
 
 #[derive(Parser, Debug)]
 struct RunArgs {
-    /// Path to model directory (containing safetensors + config.json + tokenizer.json)
+    /// Path to a model directory or a single .gguf file
     #[arg(long)]
     model: String,
 
@@ -74,7 +74,7 @@ struct RunArgs {
 
 #[derive(Parser, Debug)]
 struct ReplArgs {
-    /// Path to model directory (containing safetensors + config.json + tokenizer.json)
+    /// Path to a model directory or a single .gguf file
     #[arg(long)]
     model: String,
 
@@ -111,7 +111,7 @@ struct ConvertModelArgs {
 
 #[derive(Parser, Debug)]
 struct BenchArgs {
-    /// Path to model directory (containing safetensors + config.json + tokenizer.json)
+    /// Path to a model directory or a single .gguf file
     #[arg(long)]
     model: String,
 

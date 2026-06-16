@@ -3186,6 +3186,7 @@ dependencies = [
  "burn-dispatch",
  "burn-ndarray",
  "burn-rocm",
+ "candle-core",
  "clap",
  "cudarc",
  "ggml-quants",

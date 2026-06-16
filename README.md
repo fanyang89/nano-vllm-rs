@@ -41,10 +41,17 @@ Notes:
 - CPU, CUDA, and ROCm use Burn's `Dispatch` backend.
 - CUDA tasks pin `/usr/local/cuda-13.2` by default. Override with `CUDA_HOME=...`.
 - CUDA memory settings can be overridden with `NANO_VLLM_MAX_NUM_SEQS`, `NANO_VLLM_MAX_MODEL_LEN`, `NANO_VLLM_MAX_BATCHED_TOKENS`, `NANO_VLLM_GPU_MEMORY_UTILIZATION`, and `NANO_VLLM_KVCACHE_BLOCK_SIZE`.
+- The CUDA path uses `bf16`, which requires NVIDIA hardware with native bf16 support and a working CUDA 12.x toolchain.
 
 ## GGUF Models
 
 GGUF model files can be passed directly as `--model`.
+
+Run a single-file GGUF model on CPU:
+
+```bash
+cargo run --release -- run --device cpu --model ./models/zeta-gguf/zed-industries_zeta-Q4_K_M.gguf --prompt "Hello"
+```
 
 ```bash
 NANO_VLLM_TOKENIZER_PATH=./models/unsloth-Qwen3-0.6B/tokenizer.json \

@@ -61,7 +61,7 @@ struct MaterializedWeightData {
 }
 
 impl<B: Backend<IntElem = i32>> Qwen3ForCausalLM<B> {
-    pub fn new(
+    pub(crate) fn new(
         config: &ModelConfig,
         model_path: &std::path::Path,
         device: &B::Device,

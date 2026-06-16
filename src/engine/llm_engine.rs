@@ -4,7 +4,6 @@ use std::time::Instant;
 use anyhow::Result;
 use burn::tensor::backend::Backend;
 use indicatif::{ProgressBar, ProgressStyle};
-use serde::Deserialize;
 
 use crate::backend::BackendMemoryKind;
 #[cfg(feature = "cpu")]
@@ -13,11 +12,12 @@ use crate::backend::CpuBackend;
 use crate::backend::CudaBackend;
 #[cfg(feature = "rocm")]
 use crate::backend::RocmBackend;
-use crate::chat::{ChatFormat, format_single_prompt};
-use crate::config::{EngineConfig, ModelConfig};
+use crate::chat::{format_single_prompt, ChatFormat};
+use crate::config::EngineConfig;
 use crate::engine::model_runner::ModelRunner;
 use crate::engine::scheduler::Scheduler;
 use crate::engine::sequence::Sequence;
+use crate::model_loader::load_model_assets;
 use crate::sampling_params::SamplingParams;
 use crate::utils::profiler;
 
@@ -75,19 +75,6 @@ pub struct LLMEngineImpl<B: Backend<IntElem = i32> + BackendMemoryKind> {
     model_runner: ModelRunner<B>,
     block_size: usize,
     chat_format: ChatFormat,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(untagged)]
-enum EosTokenId {
-    Single(u32),
-    Multiple(Vec<u32>),
-}
-
-#[derive(Debug, Deserialize)]
-struct GenerationConfig {
-    #[serde(default)]
-    eos_token_id: Option<EosTokenId>,
 }
 
 impl LLMEngine {
@@ -354,54 +341,33 @@ fn update_progress_message(pb: &ProgressBar, progress: &ProgressConfig, stats: &
 impl<B: Backend<IntElem = i32> + BackendMemoryKind> LLMEngineImpl<B> {
     fn new(model_path: &str, device: B::Device) -> Result<Self> {
         let model_path = std::path::PathBuf::from(model_path);
-        let model_config = ModelConfig::from_dir(&model_path)?;
+        let assets = load_model_assets(&model_path)?;
+        let model_config = assets.model_config.clone();
         let mut engine_config = EngineConfig::new(model_path.clone(), &model_config)?;
-        let model_runner = ModelRunner::<B>::new(&mut engine_config, &model_config, device)?;
+        let model_runner = ModelRunner::<B>::new(
+            &mut engine_config,
+            &model_config,
+            assets.repo.as_ref(),
+            device,
+        )?;
+        let tokenizer = assets.tokenizer;
 
-        let model_dir = if model_path.is_dir() {
-            model_path.as_path()
+        if let Some(eos_id) = assets.eos_token_id {
+            engine_config.eos_token_id = eos_id;
+        } else if let Some(id) = model_config.eos_token_id {
+            engine_config.eos_token_id = id;
         } else {
-            model_path
-                .parent()
-                .unwrap_or_else(|| std::path::Path::new("."))
-        };
-        let tokenizer_path = std::env::var_os("NANO_VLLM_TOKENIZER_PATH")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| model_dir.join("tokenizer.json"));
-        let tokenizer = tokenizers::Tokenizer::from_file(&tokenizer_path)
-            .map_err(|e| anyhow::anyhow!("failed to load tokenizer: {e}"))?;
-
-        let generation_config_path = model_dir.join("generation_config.json");
-        if let Ok(content) = std::fs::read_to_string(&generation_config_path) {
-            if let Ok(gen_cfg) = serde_json::from_str::<GenerationConfig>(&content) {
-                match gen_cfg.eos_token_id {
-                    Some(EosTokenId::Single(id)) => engine_config.eos_token_id = id,
-                    Some(EosTokenId::Multiple(ids)) => {
-                        if let Some(id) = ids.first().copied() {
-                            engine_config.eos_token_id = id;
-                        }
-                    }
-                    None => {}
-                }
+            let vocab = tokenizer.get_vocab(true);
+            if let Some(&eos_id) = vocab
+                .get("<|im_end|>")
+                .or_else(|| vocab.get("<|endoftext|>"))
+                .or_else(|| vocab.get("</s>"))
+            {
+                engine_config.eos_token_id = eos_id;
             }
         }
 
-        if engine_config.eos_token_id == 0 {
-            if let Some(id) = model_config.eos_token_id {
-                engine_config.eos_token_id = id;
-            } else {
-                let vocab = tokenizer.get_vocab(true);
-                if let Some(&eos_id) = vocab
-                    .get("<|im_end|>")
-                    .or_else(|| vocab.get("<|endoftext|>"))
-                    .or_else(|| vocab.get("</s>"))
-                {
-                    engine_config.eos_token_id = eos_id;
-                }
-            }
-        }
-
-        let chat_format = ChatFormat::from_model_config(&model_config);
+        let chat_format = assets.chat_format;
         let block_size = engine_config.kvcache_block_size;
         let scheduler = Scheduler::new(&engine_config);
 
