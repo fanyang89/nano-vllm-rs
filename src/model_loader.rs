@@ -94,11 +94,28 @@ fn load_hf_eos_token_id(
 
 fn load_gguf_model_assets(model_path: &Path) -> Result<LoadedModelAssets> {
     let repo = GgufRepo::from_file(model_path)?;
-    let model_config = repo.model_config()?;
+    let architecture = repo.required_string("general.architecture")?;
+
+    if architecture == "qwen3" {
+        let model_config = ModelConfig::from_dir(model_path)?;
+        let tokenizer = load_sidecar_tokenizer(model_path)?;
+        let eos_token_id = model_config.eos_token_id;
+        let chat_format = ChatFormat::from_model_config(&model_config);
+
+        return Ok(LoadedModelAssets {
+            model_config,
+            tokenizer,
+            eos_token_id,
+            chat_format,
+            repo: Box::new(EmptyWeightRepo),
+        });
+    }
+
     ensure!(
-        model_config.model_type.as_deref() == Some("qwen2"),
-        "GGUF support currently only handles qwen2/qwen2.5 models"
+        architecture == "qwen2",
+        "unsupported GGUF architecture: {architecture}; supported architectures are qwen2 and qwen3"
     );
+    let model_config = repo.model_config()?;
     let tokenizer = repo.tokenizer()?;
     let eos_token_id = repo.optional_u32("tokenizer.ggml.eos_token_id")?;
 
@@ -109,6 +126,22 @@ fn load_gguf_model_assets(model_path: &Path) -> Result<LoadedModelAssets> {
         chat_format: ChatFormat::Plain,
         repo: Box::new(repo),
     })
+}
+
+fn load_sidecar_tokenizer(model_path: &Path) -> Result<Tokenizer> {
+    let model_dir = model_path.parent().unwrap_or_else(|| Path::new("."));
+    let tokenizer_path = std::env::var_os("NANO_VLLM_TOKENIZER_PATH")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| model_dir.join("tokenizer.json"));
+    Tokenizer::from_file(&tokenizer_path).map_err(|e| anyhow!("failed to load tokenizer: {e}"))
+}
+
+struct EmptyWeightRepo;
+
+impl WeightRepo for EmptyWeightRepo {
+    fn tensor_data(&self, key: &str) -> Result<TensorBuffer> {
+        bail!("weight repo is not available for tensor key: {key}")
+    }
 }
 
 struct GgufRepo {
