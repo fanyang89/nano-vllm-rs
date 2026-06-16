@@ -1,5 +1,5 @@
-use anyhow::{Result, ensure};
-use burn::tensor::{DType, Element, Int, Tensor, TensorData, backend::Backend};
+use anyhow::{ensure, Result};
+use burn::tensor::{backend::Backend, DType, Element, Int, Tensor, TensorData};
 
 #[derive(Clone)]
 pub struct RotaryEmbedding<B: Backend> {
@@ -37,15 +37,13 @@ impl<B: Backend> RotaryEmbedding<B> {
         Ok(Self {
             head_dim,
             max_position_embeddings,
-            cos_cached: Tensor::<B, 2>::from_data_dtype(
+            cos_cached: Tensor::<B, 2>::from_data(
                 TensorData::new(cos_cached, [max_position_embeddings, half]),
-                device,
-                DType::F32,
+                (device, DType::F32),
             ),
-            sin_cached: Tensor::<B, 2>::from_data_dtype(
+            sin_cached: Tensor::<B, 2>::from_data(
                 TensorData::new(sin_cached, [max_position_embeddings, half]),
-                device,
-                DType::F32,
+                (device, DType::F32),
             ),
         })
     }
