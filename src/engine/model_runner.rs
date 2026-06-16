@@ -1,13 +1,13 @@
 use anyhow::Result;
-use burn::tensor::{Int, Tensor, TensorData, backend::Backend};
+use burn::tensor::{backend::Backend, Int, Tensor, TensorData};
 
 use crate::backend::BackendMemoryKind;
 use crate::config::{EngineConfig, ModelConfig};
 use crate::engine::kv_cache::KvCache;
 use crate::engine::sequence::Sequence;
 use crate::layers::sampler;
-use crate::model::CausalLMModel;
 use crate::model::common::WeightRepo;
+use crate::model::CausalLMModel;
 use crate::utils::context::AttentionContext;
 use crate::utils::profiler::{self, Scope};
 
@@ -177,6 +177,7 @@ impl<B: Backend<IntElem = i32> + BackendMemoryKind> ModelRunner<B> {
             last_block_ids: None,
             last_block_lens: None,
             kv_slot_indices: need_block_tables.then_some(kv_slot_indices),
+            block_tables: None,
         };
 
         Ok((input_ids, positions, ctx))
@@ -191,6 +192,7 @@ impl<B: Backend<IntElem = i32> + BackendMemoryKind> ModelRunner<B> {
         let mut slot_mapping = Vec::new();
         let mut context_lens = Vec::new();
         let mut kv_slot_indices = Vec::with_capacity(seqs.len());
+        let mut block_tables = Vec::with_capacity(seqs.len());
         let mut last_block_ids = Vec::with_capacity(seqs.len());
         let mut last_block_lens = Vec::with_capacity(seqs.len());
 
@@ -198,7 +200,10 @@ impl<B: Backend<IntElem = i32> + BackendMemoryKind> ModelRunner<B> {
             input_ids.push(seq.last_token() as i32);
             positions.push((seq.len() - 1) as i32);
             context_lens.push(seq.len() as i32);
-            kv_slot_indices.push(self.int_tensor_1d(self.seq_kv_slots(seq, seq.len())));
+            block_tables.push(seq.block_table.clone());
+            if seqs.len() != 1 {
+                kv_slot_indices.push(self.int_tensor_1d(self.seq_kv_slots(seq, seq.len())));
+            }
             let last_block_id = *seq.block_table.last().unwrap();
             let last_block_len = seq.last_block_num_tokens();
             last_block_ids.push(last_block_id);
@@ -236,7 +241,8 @@ impl<B: Backend<IntElem = i32> + BackendMemoryKind> ModelRunner<B> {
             context_lens_host: Some(context_lens),
             last_block_ids: Some(last_block_ids),
             last_block_lens: Some(last_block_lens),
-            kv_slot_indices: Some(kv_slot_indices),
+            kv_slot_indices: (seqs.len() != 1).then_some(kv_slot_indices),
+            block_tables: Some(block_tables),
         };
 
         Ok((input_ids, positions, ctx))

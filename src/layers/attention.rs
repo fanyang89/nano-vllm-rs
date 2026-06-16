@@ -1,6 +1,6 @@
 use anyhow::Result;
 use burn::tensor::activation::softmax;
-use burn::tensor::{DType, Element, Int, Tensor, backend::Backend};
+use burn::tensor::{backend::Backend, DType, Element, Int, Tensor};
 
 use crate::engine::kv_cache::KvCache;
 use crate::utils::context::AttentionContext;
@@ -112,10 +112,6 @@ impl Attention {
             .context_lens_host
             .as_ref()
             .expect("decode requires context_lens");
-        let kv_slot_indices = ctx
-            .kv_slot_indices
-            .as_ref()
-            .expect("decode requires kv_slot_indices");
         let last_block_ids = ctx
             .last_block_ids
             .as_ref()
@@ -124,11 +120,12 @@ impl Attention {
             .last_block_lens
             .as_ref()
             .expect("decode requires last_block_lens");
+        let kv_slot_indices = ctx.kv_slot_indices.as_ref();
+        let block_tables = ctx.block_tables.as_ref();
 
         let batch_size = q.shape().as_slice()[0];
         if batch_size == 1 {
             let ctx_len = context_lens[0] as usize;
-            debug_assert_eq!(kv_slot_indices[0].shape().as_slice()[0], ctx_len);
             let _scope = Scope::new("store_kvcache");
             let k_i = k
                 .clone()
@@ -147,14 +144,29 @@ impl Attention {
             )?;
             profiler::sync_backend::<B>(kv_cache.device())?;
             drop(_scope);
-            let _scope = Scope::new("decode_gather_kv");
-            let (k_i, v_i) = kv_cache.gather(ctx.seq_ids[0], &kv_slot_indices[0], ctx_len)?;
-            profiler::sync_backend::<B>(kv_cache.device())?;
-            drop(_scope);
-            return self.scaled_dot_product_attention(q, &k_i, &v_i, false);
+            let _scope = Scope::new("decode_sdpa");
+            let out = if let Some(block_tables) = block_tables {
+                let _gather_scope = Scope::new("decode_gather_kv");
+                let (k_blocks, v_blocks) =
+                    kv_cache.gather_block_tensors(ctx.seq_ids[0], &block_tables[0], ctx_len)?;
+                profiler::sync_backend::<B>(kv_cache.device())?;
+                drop(_gather_scope);
+                self.single_decode_attention_blocks(q, &k_blocks, &v_blocks)?
+            } else {
+                let _gather_scope = Scope::new("decode_gather_kv");
+                let kv_slot_indices = kv_slot_indices.expect("decode requires kv_slot_indices");
+                debug_assert_eq!(kv_slot_indices[0].shape().as_slice()[0], ctx_len);
+                let (k_i, v_i) = kv_cache.gather(ctx.seq_ids[0], &kv_slot_indices[0], ctx_len)?;
+                profiler::sync_backend::<B>(kv_cache.device())?;
+                drop(_gather_scope);
+                self.single_decode_attention(q, &k_i, &v_i)?
+            };
+            profiler::sync_backend::<B>(&out.device())?;
+            return Ok(out);
         }
 
         let max_ctx_len = context_lens.iter().copied().max().unwrap_or(0) as usize;
+        let kv_slot_indices = kv_slot_indices.expect("decode requires kv_slot_indices");
         for (i, &ctx_len) in context_lens.iter().enumerate() {
             let _scope = Scope::new("store_kvcache");
             let k_i = k
@@ -187,6 +199,80 @@ impl Attention {
         profiler::sync_backend::<B>(kv_cache.device())?;
         drop(_scope);
         self.batched_decode_attention(q, &k, &v, context_lens)
+    }
+
+    fn single_decode_attention<B: Backend<IntElem = i32>>(
+        &self,
+        q: &Tensor<B, 3>,
+        k: &Tensor<B, 3>,
+        v: &Tensor<B, 3>,
+    ) -> Result<Tensor<B, 3>> {
+        let groups = self.num_heads / self.num_kv_heads;
+        let native_dtype = <B::FloatElem as Element>::dtype();
+
+        let qh = q
+            .clone()
+            .reshape([self.num_kv_heads, groups, self.head_dim]);
+        let kh = k.clone().swap_dims(0, 1).swap_dims(1, 2);
+        let vh = v.clone().swap_dims(0, 1);
+
+        let attn = qh.matmul(kh).mul_scalar(self.scale).cast(DType::F32);
+        let attn = softmax(attn, 2).cast(native_dtype);
+        let out = attn.matmul(vh);
+        Ok(out.reshape([1, self.num_heads, self.head_dim]))
+    }
+
+    fn single_decode_attention_blocks<B: Backend<IntElem = i32>>(
+        &self,
+        q: &Tensor<B, 3>,
+        k_blocks: &[Tensor<B, 3>],
+        v_blocks: &[Tensor<B, 3>],
+    ) -> Result<Tensor<B, 3>> {
+        debug_assert_eq!(k_blocks.len(), v_blocks.len());
+        let groups = self.num_heads / self.num_kv_heads;
+        let native_dtype = <B::FloatElem as Element>::dtype();
+        let qh = q
+            .clone()
+            .reshape([self.num_kv_heads, groups, self.head_dim]);
+
+        let mut score_parts = Vec::with_capacity(k_blocks.len());
+        let mut block_lens = Vec::with_capacity(k_blocks.len());
+        for k_block in k_blocks {
+            let block_len = k_block.shape().as_slice()[0];
+            let kh = k_block.clone().swap_dims(0, 1).swap_dims(1, 2);
+            score_parts.push(
+                qh.clone()
+                    .matmul(kh)
+                    .mul_scalar(self.scale)
+                    .cast(DType::F32),
+            );
+            block_lens.push(block_len);
+        }
+
+        let attn = if score_parts.len() == 1 {
+            softmax(score_parts.pop().expect("checked"), 2).cast(native_dtype)
+        } else {
+            softmax(Tensor::<B, 3>::cat(score_parts, 2), 2).cast(native_dtype)
+        };
+
+        let mut out: Option<Tensor<B, 3>> = None;
+        let mut start = 0;
+        for (&block_len, v_block) in block_lens.iter().zip(v_blocks.iter()) {
+            let weights =
+                attn.clone()
+                    .slice([0..self.num_kv_heads, 0..groups, start..start + block_len]);
+            let vh = v_block.clone().swap_dims(0, 1);
+            let part = weights.matmul(vh);
+            out = Some(match out {
+                Some(acc) => acc + part,
+                None => part,
+            });
+            start += block_len;
+        }
+
+        Ok(out
+            .expect("decode attention requires non-empty kv")
+            .reshape([1, self.num_heads, self.head_dim]))
     }
 
     fn batched_decode_attention<B: Backend<IntElem = i32>>(

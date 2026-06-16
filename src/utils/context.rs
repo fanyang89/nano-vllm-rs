@@ -1,4 +1,4 @@
-use burn::tensor::{Int, Tensor, backend::Backend};
+use burn::tensor::{backend::Backend, Int, Tensor};
 
 /// Context passed through the model forward pass to attention layers.
 pub struct AttentionContext<B: Backend> {
@@ -28,4 +28,6 @@ pub struct AttentionContext<B: Backend> {
     pub last_block_lens: Option<Vec<usize>>,
     /// Per-sequence flat slot indices into the KV cache.
     pub kv_slot_indices: Option<Vec<Tensor<B, 1, Int>>>,
+    /// Per-sequence block tables for decode fast paths.
+    pub block_tables: Option<Vec<Vec<usize>>>,
 }
