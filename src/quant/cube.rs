@@ -39,6 +39,14 @@ pub trait QuantizedMatmulBackend: burn::tensor::backend::Backend {
         expert_indices: IntTensor<Self>,
         input: FloatTensor<Self>,
     ) -> FloatTensor<Self>;
+
+    fn packed_embedding(
+        weight: &Self::PackedWeight,
+        kind: GgmlType,
+        rows: usize,
+        cols: usize,
+        indices: IntTensor<Self>,
+    ) -> FloatTensor<Self>;
 }
 
 #[derive(Clone)]
@@ -104,6 +112,17 @@ impl<B: QuantizedMatmulBackend> PackedQuantizedWeight<B> {
             self.cols,
             Shape::new([tokens, self.rows]),
             input.into_primitive().tensor(),
+        );
+        BurnTensor::from_primitive(TensorPrimitive::Float(output))
+    }
+
+    pub fn embedding(&self, indices: BurnTensor<B, 1, Int>) -> BurnTensor<B, 2> {
+        let output = B::packed_embedding(
+            &self.primitive,
+            self.kind,
+            self.rows,
+            self.cols,
+            indices.into_primitive(),
         );
         BurnTensor::from_primitive(TensorPrimitive::Float(output))
     }
@@ -321,6 +340,75 @@ impl<R: CubeRuntime, F: FloatElement, I: IntElement, BT: BoolElement> QuantizedM
         }
         output
     }
+
+    fn packed_embedding(
+        weight: &Self::PackedWeight,
+        kind: GgmlType,
+        rows: usize,
+        cols: usize,
+        indices: IntTensor<Self>,
+    ) -> FloatTensor<Self> {
+        weight.assert_is_on_same_device(&indices);
+        let indices = into_contiguous(indices);
+        let tokens = indices.meta.shape()[0];
+        let output_elements = tokens * cols;
+        let output_handle = indices.client.empty(output_elements * size_of::<F>());
+        let output = CubeTensor::new_contiguous(
+            indices.client.clone(),
+            indices.device.clone(),
+            Shape::new([tokens, cols]),
+            output_handle,
+            F::dtype(),
+        );
+        let cube_dim = CubeDim::new_1d(64);
+        let cube_count =
+            CubeCount::Static(output_elements.div_ceil(cube_dim.x as usize) as u32, 1, 1);
+
+        match kind {
+            GgmlType::Q4K => q4_k_embedding_kernel::launch::<F, I, R>(
+                &indices.client,
+                cube_count,
+                cube_dim,
+                weight.clone().into_tensor_arg(),
+                indices.clone().into_tensor_arg(),
+                output.clone().into_tensor_arg(),
+                rows,
+                cols,
+            ),
+            GgmlType::Q5K => q5_k_embedding_kernel::launch::<F, I, R>(
+                &indices.client,
+                cube_count,
+                cube_dim,
+                weight.clone().into_tensor_arg(),
+                indices.clone().into_tensor_arg(),
+                output.clone().into_tensor_arg(),
+                rows,
+                cols,
+            ),
+            GgmlType::Q6K => q6_k_embedding_kernel::launch::<F, I, R>(
+                &indices.client,
+                cube_count,
+                cube_dim,
+                weight.clone().into_tensor_arg(),
+                indices.clone().into_tensor_arg(),
+                output.clone().into_tensor_arg(),
+                rows,
+                cols,
+            ),
+            GgmlType::Q8_0 => q8_0_embedding_kernel::launch::<F, I, R>(
+                &indices.client,
+                cube_count,
+                cube_dim,
+                weight.clone().into_tensor_arg(),
+                indices.clone().into_tensor_arg(),
+                output.clone().into_tensor_arg(),
+                rows,
+                cols,
+            ),
+            _ => unreachable!("packed embedding type was validated during construction"),
+        }
+        output
+    }
 }
 
 #[cube(launch)]
@@ -352,41 +440,41 @@ fn q4_k_dot<F: Float>(
 ) -> f32 {
     let mut sum = 0.0f32;
     for col in 0..cols {
-        let block = col / Q4_K_BLOCK_VALUES;
-        let within = col % Q4_K_BLOCK_VALUES;
-        let group = within / 64;
-        let high = within % 64 >= 32;
-        let scale_index = if high { group * 2 + 1 } else { group * 2 };
-        let block_offset = row_offset + block * Q4_K_BLOCK_BYTES;
-        let scales_offset = block_offset + 4;
-
-        let delta_bits =
-            u16::cast_from(weight[block_offset]) | (u16::cast_from(weight[block_offset + 1]) << 8);
-        let min_bits = u16::cast_from(weight[block_offset + 2])
-            | (u16::cast_from(weight[block_offset + 3]) << 8);
-        let delta = f32::cast_from(Half::from_bits(delta_bits));
-        let delta_min = f32::cast_from(Half::from_bits(min_bits));
-
-        let scale = if scale_index < 4 {
-            weight[scales_offset + scale_index] & 0x3f
-        } else {
-            (weight[scales_offset + scale_index + 4] & 0x0f)
-                | ((weight[scales_offset + scale_index - 4] >> 6) << 4)
-        };
-        let min = if scale_index < 4 {
-            weight[scales_offset + scale_index + 4] & 0x3f
-        } else {
-            (weight[scales_offset + scale_index + 4] >> 4)
-                | ((weight[scales_offset + scale_index] >> 6) << 4)
-        };
-
-        let packed = weight[block_offset + 16 + group * 32 + within % 32];
-        let quant = if high { packed >> 4 } else { packed & 0x0f };
-        let value =
-            delta * f32::cast_from(scale) * f32::cast_from(quant) - delta_min * f32::cast_from(min);
-        sum += value * f32::cast_from(input[input_offset + col]);
+        sum += q4_k_value(weight, row_offset, col) * f32::cast_from(input[input_offset + col]);
     }
     sum
+}
+
+#[cube]
+fn q4_k_value(weight: &Tensor<u8>, row_offset: usize, col: usize) -> f32 {
+    let block = col / Q4_K_BLOCK_VALUES;
+    let within = col % Q4_K_BLOCK_VALUES;
+    let group = within / 64;
+    let high = within % 64 >= 32;
+    let scale_index = if high { group * 2 + 1 } else { group * 2 };
+    let block_offset = row_offset + block * Q4_K_BLOCK_BYTES;
+    let scales_offset = block_offset + 4;
+    let delta_bits =
+        u16::cast_from(weight[block_offset]) | (u16::cast_from(weight[block_offset + 1]) << 8);
+    let min_bits =
+        u16::cast_from(weight[block_offset + 2]) | (u16::cast_from(weight[block_offset + 3]) << 8);
+    let delta = f32::cast_from(Half::from_bits(delta_bits));
+    let delta_min = f32::cast_from(Half::from_bits(min_bits));
+    let scale = if scale_index < 4 {
+        weight[scales_offset + scale_index] & 0x3f
+    } else {
+        (weight[scales_offset + scale_index + 4] & 0x0f)
+            | ((weight[scales_offset + scale_index - 4] >> 6) << 4)
+    };
+    let min = if scale_index < 4 {
+        weight[scales_offset + scale_index + 4] & 0x3f
+    } else {
+        (weight[scales_offset + scale_index + 4] >> 4)
+            | ((weight[scales_offset + scale_index] >> 6) << 4)
+    };
+    let packed = weight[block_offset + 16 + group * 32 + within % 32];
+    let quant = if high { packed >> 4 } else { packed & 0x0f };
+    delta * f32::cast_from(scale) * f32::cast_from(quant) - delta_min * f32::cast_from(min)
 }
 
 #[cube(launch)]
@@ -417,45 +505,48 @@ fn q5_k_dot<F: Float>(
 ) -> f32 {
     let mut sum = 0.0f32;
     for col in 0..cols {
-        let block = col / Q5_K_BLOCK_VALUES;
-        let within = col % Q5_K_BLOCK_VALUES;
-        let group = within / 64;
-        let high_half = within % 64 >= 32;
-        let scale_index = if high_half { group * 2 + 1 } else { group * 2 };
-        let block_offset = row_offset + block * Q5_K_BLOCK_BYTES;
-        let scales_offset = block_offset + 4;
-        let delta_bits =
-            u16::cast_from(weight[block_offset]) | (u16::cast_from(weight[block_offset + 1]) << 8);
-        let min_bits = u16::cast_from(weight[block_offset + 2])
-            | (u16::cast_from(weight[block_offset + 3]) << 8);
-        let delta = f32::cast_from(Half::from_bits(delta_bits));
-        let delta_min = f32::cast_from(Half::from_bits(min_bits));
-        let scale = if scale_index < 4 {
-            weight[scales_offset + scale_index] & 0x3f
-        } else {
-            (weight[scales_offset + scale_index + 4] & 0x0f)
-                | ((weight[scales_offset + scale_index - 4] >> 6) << 4)
-        };
-        let min = if scale_index < 4 {
-            weight[scales_offset + scale_index + 4] & 0x3f
-        } else {
-            (weight[scales_offset + scale_index + 4] >> 4)
-                | ((weight[scales_offset + scale_index] >> 6) << 4)
-        };
-        let packed = weight[block_offset + 48 + group * 32 + within % 32];
-        let low = if high_half {
-            packed >> 4
-        } else {
-            packed & 0x0f
-        };
-        let high_bits = weight[block_offset + 16 + within % 32];
-        let high = ((high_bits >> u8::cast_from(scale_index)) & 1) << 4;
-        let quant = low | high;
-        let value =
-            delta * f32::cast_from(scale) * f32::cast_from(quant) - delta_min * f32::cast_from(min);
-        sum += value * f32::cast_from(input[input_offset + col]);
+        sum += q5_k_value(weight, row_offset, col) * f32::cast_from(input[input_offset + col]);
     }
     sum
+}
+
+#[cube]
+fn q5_k_value(weight: &Tensor<u8>, row_offset: usize, col: usize) -> f32 {
+    let block = col / Q5_K_BLOCK_VALUES;
+    let within = col % Q5_K_BLOCK_VALUES;
+    let group = within / 64;
+    let high_half = within % 64 >= 32;
+    let scale_index = if high_half { group * 2 + 1 } else { group * 2 };
+    let block_offset = row_offset + block * Q5_K_BLOCK_BYTES;
+    let scales_offset = block_offset + 4;
+    let delta_bits =
+        u16::cast_from(weight[block_offset]) | (u16::cast_from(weight[block_offset + 1]) << 8);
+    let min_bits =
+        u16::cast_from(weight[block_offset + 2]) | (u16::cast_from(weight[block_offset + 3]) << 8);
+    let delta = f32::cast_from(Half::from_bits(delta_bits));
+    let delta_min = f32::cast_from(Half::from_bits(min_bits));
+    let scale = if scale_index < 4 {
+        weight[scales_offset + scale_index] & 0x3f
+    } else {
+        (weight[scales_offset + scale_index + 4] & 0x0f)
+            | ((weight[scales_offset + scale_index - 4] >> 6) << 4)
+    };
+    let min = if scale_index < 4 {
+        weight[scales_offset + scale_index + 4] & 0x3f
+    } else {
+        (weight[scales_offset + scale_index + 4] >> 4)
+            | ((weight[scales_offset + scale_index] >> 6) << 4)
+    };
+    let packed = weight[block_offset + 48 + group * 32 + within % 32];
+    let low = if high_half {
+        packed >> 4
+    } else {
+        packed & 0x0f
+    };
+    let high_bits = weight[block_offset + 16 + within % 32];
+    let high = ((high_bits >> u8::cast_from(scale_index)) & 1) << 4;
+    let quant = low | high;
+    delta * f32::cast_from(scale) * f32::cast_from(quant) - delta_min * f32::cast_from(min)
 }
 
 #[cube(launch)]
@@ -487,16 +578,21 @@ fn q8_0_dot<F: Float>(
 ) -> f32 {
     let mut sum = 0.0f32;
     for col in 0..cols {
-        let block = col / Q8_0_BLOCK_VALUES;
-        let within = col % Q8_0_BLOCK_VALUES;
-        let block_offset = row_offset + block * Q8_0_BLOCK_BYTES;
-        let delta_bits =
-            u16::cast_from(weight[block_offset]) | (u16::cast_from(weight[block_offset + 1]) << 8);
-        let delta = f32::cast_from(Half::from_bits(delta_bits));
-        let quant = i8::reinterpret(weight[block_offset + 2 + within]);
-        sum += delta * f32::cast_from(quant) * f32::cast_from(input[input_offset + col]);
+        sum += q8_0_value(weight, row_offset, col) * f32::cast_from(input[input_offset + col]);
     }
     sum
+}
+
+#[cube]
+fn q8_0_value(weight: &Tensor<u8>, row_offset: usize, col: usize) -> f32 {
+    let block = col / Q8_0_BLOCK_VALUES;
+    let within = col % Q8_0_BLOCK_VALUES;
+    let block_offset = row_offset + block * Q8_0_BLOCK_BYTES;
+    let delta_bits =
+        u16::cast_from(weight[block_offset]) | (u16::cast_from(weight[block_offset + 1]) << 8);
+    let delta = f32::cast_from(Half::from_bits(delta_bits));
+    let quant = i8::reinterpret(weight[block_offset + 2 + within]);
+    delta * f32::cast_from(quant)
 }
 
 #[cube(launch)]
@@ -527,32 +623,118 @@ fn q6_k_dot<F: Float>(
 ) -> f32 {
     let mut sum = 0.0f32;
     for col in 0..cols {
-        let block = col / Q6_K_BLOCK_VALUES;
-        let within = col % Q6_K_BLOCK_VALUES;
-        let half_block = within / 128;
-        let quarter = within % 128 / 32;
-        let index = within % 32;
-        let block_offset = row_offset + block * Q6_K_BLOCK_BYTES;
-        let ql_index = block_offset + half_block * 64 + index + (quarter % 2) * 32;
-        let low = if quarter < 2 {
-            weight[ql_index] & 0x0f
-        } else {
-            weight[ql_index] >> 4
-        };
-        let qh = weight[block_offset + 128 + half_block * 32 + index];
-        let high = (qh >> u8::cast_from(quarter * 2)) & 0x03;
-        let quant = i32::cast_from(low | (high << 4)) - 32;
-        let scale =
-            i8::reinterpret(weight[block_offset + 192 + half_block * 8 + quarter * 2 + index / 16]);
-        let delta_bits = u16::cast_from(weight[block_offset + 208])
-            | (u16::cast_from(weight[block_offset + 209]) << 8);
-        let delta = f32::cast_from(Half::from_bits(delta_bits));
-        sum += delta
-            * f32::cast_from(scale)
-            * f32::cast_from(quant)
-            * f32::cast_from(input[input_offset + col]);
+        sum += q6_k_value(weight, row_offset, col) * f32::cast_from(input[input_offset + col]);
     }
     sum
+}
+
+#[cube]
+fn q6_k_value(weight: &Tensor<u8>, row_offset: usize, col: usize) -> f32 {
+    let block = col / Q6_K_BLOCK_VALUES;
+    let within = col % Q6_K_BLOCK_VALUES;
+    let half_block = within / 128;
+    let quarter = within % 128 / 32;
+    let index = within % 32;
+    let block_offset = row_offset + block * Q6_K_BLOCK_BYTES;
+    let ql_index = block_offset + half_block * 64 + index + (quarter % 2) * 32;
+    let low = if quarter < 2 {
+        weight[ql_index] & 0x0f
+    } else {
+        weight[ql_index] >> 4
+    };
+    let qh = weight[block_offset + 128 + half_block * 32 + index];
+    let high = (qh >> u8::cast_from(quarter * 2)) & 0x03;
+    let quant = i32::cast_from(low | (high << 4)) - 32;
+    let scale =
+        i8::reinterpret(weight[block_offset + 192 + half_block * 8 + quarter * 2 + index / 16]);
+    let delta_bits = u16::cast_from(weight[block_offset + 208])
+        | (u16::cast_from(weight[block_offset + 209]) << 8);
+    let delta = f32::cast_from(Half::from_bits(delta_bits));
+    delta * f32::cast_from(scale) * f32::cast_from(quant)
+}
+
+#[cube(launch)]
+fn q4_k_embedding_kernel<F: Float, I: cubecl::frontend::Int>(
+    weight: &Tensor<u8>,
+    indices: &Tensor<I>,
+    output: &mut Tensor<F>,
+    #[comptime] rows: usize,
+    #[comptime] cols: usize,
+) {
+    let output_index = ABSOLUTE_POS as usize;
+    if output_index >= output.len() {
+        terminate!();
+    }
+    let row = usize::cast_from(indices[output_index / cols]);
+    if row >= rows {
+        output[output_index] = F::new(0.0_f32);
+        terminate!();
+    }
+    let row_offset = row * cols / Q4_K_BLOCK_VALUES * Q4_K_BLOCK_BYTES;
+    output[output_index] = F::cast_from(q4_k_value(weight, row_offset, output_index % cols));
+}
+
+#[cube(launch)]
+fn q5_k_embedding_kernel<F: Float, I: cubecl::frontend::Int>(
+    weight: &Tensor<u8>,
+    indices: &Tensor<I>,
+    output: &mut Tensor<F>,
+    #[comptime] rows: usize,
+    #[comptime] cols: usize,
+) {
+    let output_index = ABSOLUTE_POS as usize;
+    if output_index >= output.len() {
+        terminate!();
+    }
+    let row = usize::cast_from(indices[output_index / cols]);
+    if row >= rows {
+        output[output_index] = F::new(0.0_f32);
+        terminate!();
+    }
+    let row_offset = row * cols / Q5_K_BLOCK_VALUES * Q5_K_BLOCK_BYTES;
+    output[output_index] = F::cast_from(q5_k_value(weight, row_offset, output_index % cols));
+}
+
+#[cube(launch)]
+fn q6_k_embedding_kernel<F: Float, I: cubecl::frontend::Int>(
+    weight: &Tensor<u8>,
+    indices: &Tensor<I>,
+    output: &mut Tensor<F>,
+    #[comptime] rows: usize,
+    #[comptime] cols: usize,
+) {
+    let output_index = ABSOLUTE_POS as usize;
+    if output_index >= output.len() {
+        terminate!();
+    }
+    let row = usize::cast_from(indices[output_index / cols]);
+    if row >= rows {
+        output[output_index] = F::new(0.0_f32);
+        terminate!();
+    }
+    let row_offset = row * cols / Q6_K_BLOCK_VALUES * Q6_K_BLOCK_BYTES;
+    output[output_index] = F::cast_from(q6_k_value(weight, row_offset, output_index % cols));
+}
+
+#[cube(launch)]
+fn q8_0_embedding_kernel<F: Float, I: cubecl::frontend::Int>(
+    weight: &Tensor<u8>,
+    indices: &Tensor<I>,
+    output: &mut Tensor<F>,
+    #[comptime] rows: usize,
+    #[comptime] cols: usize,
+) {
+    let output_index = ABSOLUTE_POS as usize;
+    if output_index >= output.len() {
+        terminate!();
+    }
+    let row = usize::cast_from(indices[output_index / cols]);
+    if row >= rows {
+        output[output_index] = F::new(0.0_f32);
+        terminate!();
+    }
+    let row_offset = row * cols / Q8_0_BLOCK_VALUES * Q8_0_BLOCK_BYTES;
+    output[output_index] = F::cast_from(q8_0_value(weight, row_offset, output_index % cols));
 }
 
 #[cube(launch)]
@@ -671,6 +853,45 @@ fn q5_k_test_block() -> Vec<u8> {
         *value = low | ((15 - low) << 4);
     }
     block
+}
+
+#[cfg(test)]
+fn embedding_test_data(kind: GgmlType) -> (Vec<u8>, Vec<f32>, usize) {
+    let (first, delta_offset, cols) = match kind {
+        GgmlType::Q4K => {
+            let mut block = vec![0; Q4_K_BLOCK_BYTES];
+            block[0..2].copy_from_slice(&half::f16::from_f32(0.5).to_bits().to_le_bytes());
+            block[2..4].copy_from_slice(&half::f16::from_f32(0.25).to_bits().to_le_bytes());
+            block[4..8].fill(1);
+            block[8..12].fill(2);
+            block[12..16].fill(0x21);
+            for (index, value) in block[16..].iter_mut().enumerate() {
+                let low = (index % 16) as u8;
+                *value = low | ((15 - low) << 4);
+            }
+            (block, 0, Q4_K_BLOCK_VALUES)
+        }
+        GgmlType::Q5K => (q5_k_test_block(), 0, Q5_K_BLOCK_VALUES),
+        GgmlType::Q6K => {
+            let mut block = vec![0; Q6_K_BLOCK_BYTES];
+            block[192..208].fill(1);
+            block[208..210].copy_from_slice(&half::f16::from_f32(0.5).to_bits().to_le_bytes());
+            (block, 208, Q6_K_BLOCK_VALUES)
+        }
+        GgmlType::Q8_0 => {
+            let mut block = Vec::with_capacity(Q8_0_BLOCK_BYTES);
+            block.extend(half::f16::from_f32(0.5).to_bits().to_le_bytes());
+            block.extend((0..32).map(|value| (value as i8 - 16) as u8));
+            (block, 0, Q8_0_BLOCK_VALUES)
+        }
+        _ => unreachable!(),
+    };
+    let mut second = first.clone();
+    second[delta_offset..delta_offset + 2]
+        .copy_from_slice(&half::f16::from_f32(1.0).to_bits().to_le_bytes());
+    let mut expected = super::dequantize(kind, &second, cols).unwrap();
+    expected.extend(super::dequantize(kind, &first, cols).unwrap());
+    ([first, second].concat(), expected, cols)
 }
 
 #[cfg(all(test, feature = "cpu"))]
@@ -835,6 +1056,27 @@ mod tests {
 
         actual.assert_approx_eq::<f32>(&TensorData::new(expected, [1]), Tolerance::absolute(1e-4));
     }
+
+    #[test]
+    fn cube_cpu_packed_embeddings_match_reference() {
+        let device = Default::default();
+        for kind in [GgmlType::Q4K, GgmlType::Q5K, GgmlType::Q6K, GgmlType::Q8_0] {
+            let (data, expected, cols) = embedding_test_data(kind);
+            let weight =
+                PackedQuantizedWeight::<CpuBackend>::new(data, kind, 2, cols, &device).unwrap();
+            let actual = weight
+                .embedding(BurnTensor::from_data(
+                    TensorData::new(vec![1i32, 0], [2]),
+                    &device,
+                ))
+                .into_data();
+
+            actual.assert_approx_eq::<f32>(
+                &TensorData::new(expected, [2, cols]),
+                Tolerance::absolute(1e-4),
+            );
+        }
+    }
 }
 
 #[cfg(all(test, feature = "cuda"))]
@@ -930,5 +1172,26 @@ mod cuda_tests {
             .into_data();
 
         actual.assert_approx_eq::<f32>(&TensorData::new(expected, [1]), Tolerance::absolute(1.0));
+    }
+
+    #[test]
+    fn cube_cuda_packed_embeddings_match_reference() {
+        let device = Default::default();
+        for kind in [GgmlType::Q4K, GgmlType::Q5K, GgmlType::Q6K, GgmlType::Q8_0] {
+            let (data, expected, cols) = embedding_test_data(kind);
+            let weight =
+                PackedQuantizedWeight::<CudaBackend>::new(data, kind, 2, cols, &device).unwrap();
+            let actual = weight
+                .embedding(BurnTensor::from_data(
+                    TensorData::new(vec![1i32, 0], [2]),
+                    &device,
+                ))
+                .into_data();
+
+            actual.assert_approx_eq::<f32>(
+                &TensorData::new(expected, [2, cols]),
+                Tolerance::absolute(1.0),
+            );
+        }
     }
 }
