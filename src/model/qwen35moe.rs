@@ -1,4 +1,4 @@
-use anyhow::{Context, Result, ensure};
+use anyhow::{ensure, Context, Result};
 
 #[cfg(any(feature = "cpu", feature = "cuda"))]
 use burn::tensor::{Element, Tensor, TensorData};
@@ -12,6 +12,8 @@ use crate::quant::cube::{PackedQuantizedExperts, PackedQuantizedWeight, Quantize
 #[cfg(any(feature = "cpu", feature = "cuda"))]
 pub mod full_attention;
 pub mod gated_delta;
+#[cfg(any(feature = "cpu", feature = "cuda"))]
+pub mod moe;
 
 const ARCHITECTURE: &str = "qwen35moe";
 
@@ -144,6 +146,10 @@ impl Qwen35MoeConfig {
         ensure!(
             self.linear_num_value_heads % self.linear_num_key_heads == 0,
             "linear attention value head count must be divisible by key head count"
+        );
+        ensure!(
+            self.num_experts_per_token > 0,
+            "qwen35moe must select at least one expert"
         );
         ensure!(
             self.num_experts_per_token <= self.num_experts,
