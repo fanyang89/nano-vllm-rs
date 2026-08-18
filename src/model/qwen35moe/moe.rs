@@ -1,16 +1,87 @@
 use anyhow::{Result, ensure};
 use burn::tensor::activation::{sigmoid, silu};
-use burn::tensor::{DType, Element, Int, Tensor, TensorData};
+use burn::tensor::{DType, Element, IndexingUpdateOp, Int, Tensor, TensorData};
 
-use crate::gguf::{GgmlType, GgufFile};
+use crate::gguf::{GgmlType, GgufFile, GgufTensorBytes};
 use crate::model::qwen35moe::{
-    ExpertGateUpTensorNames, GgufLinear, MoeTensorNames, Qwen35MoeConfig, f32_data,
-    load_packed_experts,
+    ExpertGateUpTensorNames, GgufLinear, MoeTensorNames, Qwen35MoeConfig, expert_cache_capacity,
+    f32_data,
 };
 use crate::quant::cube::{PackedQuantizedExperts, PackedQuantizedWeight, QuantizedMatmulBackend};
 
 #[derive(Clone)]
-enum ExpertGateUp<B: QuantizedMatmulBackend> {
+struct HostPackedExperts {
+    data: GgufTensorBytes,
+    kind: GgmlType,
+    experts: usize,
+    rows: usize,
+    cols: usize,
+    expert_bytes: usize,
+}
+
+impl HostPackedExperts {
+    fn load(gguf: &GgufFile, name: &str, expected_shape: [usize; 3]) -> Result<Self> {
+        let info = gguf.tensor_info(name)?;
+        ensure!(
+            info.shape == expected_shape,
+            "GGUF expert tensor {name} shape mismatch: expected {expected_shape:?}, found {:?}",
+            info.shape
+        );
+        ensure!(
+            matches!(
+                info.kind,
+                GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K | GgmlType::Q8_0
+            ),
+            "unsupported packed expert tensor type for {name}: {:?}",
+            info.kind
+        );
+        let [experts, rows, cols] = expected_shape;
+        ensure!(
+            info.byte_len.is_multiple_of(experts),
+            "GGUF expert tensor {name} byte size is not divisible by expert count"
+        );
+        Ok(Self {
+            data: gguf.tensor_bytes(name)?,
+            kind: info.kind,
+            experts,
+            rows,
+            cols,
+            expert_bytes: info.byte_len / experts,
+        })
+    }
+
+    fn compact<B: QuantizedMatmulBackend>(
+        &self,
+        expert_ids: &[usize],
+        device: &B::Device,
+    ) -> Result<PackedQuantizedExperts<B>> {
+        let mut data = Vec::with_capacity(expert_ids.len() * self.expert_bytes);
+        for &expert in expert_ids {
+            ensure!(expert < self.experts, "expert index out of range");
+            let start = expert * self.expert_bytes;
+            data.extend_from_slice(&self.data.as_slice()[start..start + self.expert_bytes]);
+        }
+        PackedQuantizedExperts::new(
+            data,
+            self.kind,
+            expert_ids.len(),
+            self.rows,
+            self.cols,
+            device,
+        )
+    }
+}
+
+enum HostExpertGateUp {
+    Combined(HostPackedExperts),
+    Split {
+        gate: HostPackedExperts,
+        up: HostPackedExperts,
+    },
+}
+
+#[derive(Clone)]
+enum DeviceExpertGateUp<B: QuantizedMatmulBackend> {
     Combined(PackedQuantizedExperts<B>),
     Split {
         gate: PackedQuantizedExperts<B>,
@@ -19,10 +90,20 @@ enum ExpertGateUp<B: QuantizedMatmulBackend> {
 }
 
 #[derive(Clone)]
+struct DeviceExpertSet<B: QuantizedMatmulBackend> {
+    global_ids: Vec<usize>,
+    gate_up: DeviceExpertGateUp<B>,
+    down: PackedQuantizedExperts<B>,
+}
+
 pub struct Moe<B: QuantizedMatmulBackend<IntElem = i32>> {
     router: GgufLinear<B>,
-    experts: ExpertGateUp<B>,
-    expert_down: PackedQuantizedExperts<B>,
+    host_gate_up: HostExpertGateUp,
+    host_down: HostPackedExperts,
+    resident: Option<DeviceExpertSet<B>>,
+    last_used: Vec<u64>,
+    clock: u64,
+    cache_capacity: usize,
     shared_gate: GgufLinear<B>,
     shared_expert_gate: GgufLinear<B>,
     shared_expert_up: GgufLinear<B>,
@@ -45,9 +126,9 @@ impl<B: QuantizedMatmulBackend<IntElem = i32>> Moe<B> {
             config.expert_intermediate_size,
             config.hidden_size,
         ];
-        let experts = match names.resolve_expert_gate_up(gguf)? {
+        let host_gate_up = match names.resolve_expert_gate_up(gguf)? {
             ExpertGateUpTensorNames::Combined { gate_up } => {
-                ExpertGateUp::Combined(load_packed_experts(
+                HostExpertGateUp::Combined(HostPackedExperts::load(
                     gguf,
                     &gate_up,
                     [
@@ -55,12 +136,11 @@ impl<B: QuantizedMatmulBackend<IntElem = i32>> Moe<B> {
                         2 * config.expert_intermediate_size,
                         config.hidden_size,
                     ],
-                    device,
                 )?)
             }
-            ExpertGateUpTensorNames::Split { gate, up } => ExpertGateUp::Split {
-                gate: load_packed_experts(gguf, &gate, expert_shape, device)?,
-                up: load_packed_experts(gguf, &up, expert_shape, device)?,
+            ExpertGateUpTensorNames::Split { gate, up } => HostExpertGateUp::Split {
+                gate: HostPackedExperts::load(gguf, &gate, expert_shape)?,
+                up: HostPackedExperts::load(gguf, &up, expert_shape)?,
             },
         };
 
@@ -71,8 +151,8 @@ impl<B: QuantizedMatmulBackend<IntElem = i32>> Moe<B> {
                 [config.num_experts, config.hidden_size],
                 device,
             )?,
-            experts,
-            expert_down: load_packed_experts(
+            host_gate_up,
+            host_down: HostPackedExperts::load(
                 gguf,
                 &names.expert_down,
                 [
@@ -80,8 +160,11 @@ impl<B: QuantizedMatmulBackend<IntElem = i32>> Moe<B> {
                     config.hidden_size,
                     config.expert_intermediate_size,
                 ],
-                device,
             )?,
+            resident: None,
+            last_used: vec![0; config.num_experts],
+            clock: 0,
+            cache_capacity: expert_cache_capacity(config)?,
             shared_gate: load_vector_linear(gguf, &names.shared_gate, config.hidden_size, device)?,
             shared_expert_gate: load_linear(
                 gguf,
@@ -108,7 +191,7 @@ impl<B: QuantizedMatmulBackend<IntElem = i32>> Moe<B> {
         })
     }
 
-    pub fn forward(&self, input: Tensor<B, 2>) -> Result<Tensor<B, 2>> {
+    pub fn forward(&mut self, input: Tensor<B, 2>) -> Result<Tensor<B, 2>> {
         let [tokens, hidden_size] = input.dims();
         ensure!(hidden_size == self.hidden_size, "MoE input width mismatch");
         let router_logits = self
@@ -119,47 +202,144 @@ impl<B: QuantizedMatmulBackend<IntElem = i32>> Moe<B> {
             .to_vec::<f32>()?;
         let (expert_indices, route_weights) =
             top_k_routes(&router_logits, tokens, self.num_experts, self.top_k);
-        let routes = tokens * self.top_k;
+        for &expert in &expert_indices {
+            self.clock += 1;
+            self.last_used[expert as usize] = self.clock;
+        }
+        let unique_experts = unique_ids(&expert_indices);
         let device = input.device();
-        let routed_input = input
-            .clone()
-            .unsqueeze_dim::<3>(1)
-            .repeat(&[1, self.top_k, 1])
-            .reshape([routes, self.hidden_size]);
-        let expert_indices =
-            Tensor::<B, 1, Int>::from_data(TensorData::new(expert_indices, [routes]), &device);
-        let (gate, up) = match &self.experts {
-            ExpertGateUp::Combined(gate_up) => {
-                let projected = gate_up.matmul(routed_input.clone(), expert_indices.clone());
-                (
-                    projected
-                        .clone()
-                        .slice([0..routes, 0..self.intermediate_size]),
-                    projected.slice([
-                        0..routes,
-                        self.intermediate_size..2 * self.intermediate_size,
-                    ]),
-                )
+        let native_dtype = <B::FloatElem as Element>::dtype();
+        let mut routed_sum = Tensor::<B, 2>::zeros([tokens, self.hidden_size], &device);
+
+        for chunk in unique_experts.chunks(self.cache_capacity) {
+            let resident = self.ensure_resident(chunk, &device)?.clone();
+            let mut token_indices = Vec::new();
+            let mut local_experts = Vec::new();
+            let mut weights = Vec::new();
+            for (route, (&expert, &weight)) in expert_indices.iter().zip(&route_weights).enumerate()
+            {
+                let expert = expert as usize;
+                if !chunk.contains(&expert) {
+                    continue;
+                }
+                token_indices.push((route / self.top_k) as i32);
+                local_experts.push(
+                    resident
+                        .global_ids
+                        .iter()
+                        .position(|&cached| cached == expert)
+                        .expect("requested expert must be resident") as i32,
+                );
+                weights.push(weight);
             }
-            ExpertGateUp::Split { gate, up } => (
-                gate.matmul(routed_input.clone(), expert_indices.clone()),
-                up.matmul(routed_input, expert_indices.clone()),
-            ),
-        };
-        let routed = self.expert_down.matmul(silu(gate) * up, expert_indices)
-            * Tensor::<B, 2>::from_data(TensorData::new(route_weights, [routes, 1]), &device)
-                .cast(<B::FloatElem as Element>::dtype());
-        let routed = routed
-            .reshape([tokens, self.top_k, self.hidden_size])
-            .sum_dim(1)
-            .squeeze_dim::<2>(1);
+
+            let routes = token_indices.len();
+            let token_indices =
+                Tensor::<B, 1, Int>::from_data(TensorData::new(token_indices, [routes]), &device);
+            let local_experts =
+                Tensor::<B, 1, Int>::from_data(TensorData::new(local_experts, [routes]), &device);
+            let routed_input = input.clone().select(0, token_indices.clone());
+            let (gate, up) = match &resident.gate_up {
+                DeviceExpertGateUp::Combined(gate_up) => {
+                    let projected = gate_up.matmul(routed_input, local_experts.clone());
+                    (
+                        projected
+                            .clone()
+                            .slice([0..routes, 0..self.intermediate_size]),
+                        projected.slice([
+                            0..routes,
+                            self.intermediate_size..2 * self.intermediate_size,
+                        ]),
+                    )
+                }
+                DeviceExpertGateUp::Split { gate, up } => (
+                    gate.matmul(routed_input.clone(), local_experts.clone()),
+                    up.matmul(routed_input, local_experts.clone()),
+                ),
+            };
+            let routed = resident.down.matmul(silu(gate) * up, local_experts)
+                * Tensor::<B, 2>::from_data(TensorData::new(weights, [routes, 1]), &device)
+                    .cast(native_dtype);
+            routed_sum = routed_sum.select_assign(0, token_indices, routed, IndexingUpdateOp::Add);
+        }
 
         let shared = self.shared_expert_down.forward(
             silu(self.shared_expert_gate.forward(input.clone()))
                 * self.shared_expert_up.forward(input.clone()),
         ) * sigmoid(self.shared_gate.forward(input));
-        Ok(routed + shared)
+        Ok(routed_sum + shared)
     }
+
+    fn ensure_resident(
+        &mut self,
+        required: &[usize],
+        device: &B::Device,
+    ) -> Result<&DeviceExpertSet<B>> {
+        if self.resident.as_ref().is_some_and(|set| {
+            required
+                .iter()
+                .all(|expert| set.global_ids.contains(expert))
+        }) {
+            return Ok(self.resident.as_ref().unwrap());
+        }
+
+        let resident_ids = self
+            .resident
+            .as_ref()
+            .map(|set| set.global_ids.as_slice())
+            .unwrap_or_default();
+        let global_ids =
+            select_cache_ids(required, resident_ids, &self.last_used, self.cache_capacity);
+        let gate_up = match &self.host_gate_up {
+            HostExpertGateUp::Combined(source) => {
+                DeviceExpertGateUp::Combined(source.compact(&global_ids, device)?)
+            }
+            HostExpertGateUp::Split { gate, up } => DeviceExpertGateUp::Split {
+                gate: gate.compact(&global_ids, device)?,
+                up: up.compact(&global_ids, device)?,
+            },
+        };
+        let down = self.host_down.compact(&global_ids, device)?;
+        self.resident = Some(DeviceExpertSet {
+            global_ids,
+            gate_up,
+            down,
+        });
+        Ok(self.resident.as_ref().unwrap())
+    }
+}
+
+fn unique_ids(expert_indices: &[i32]) -> Vec<usize> {
+    let mut unique = Vec::new();
+    for &expert in expert_indices {
+        let expert = expert as usize;
+        if !unique.contains(&expert) {
+            unique.push(expert);
+        }
+    }
+    unique
+}
+
+fn select_cache_ids(
+    required: &[usize],
+    resident: &[usize],
+    last_used: &[u64],
+    capacity: usize,
+) -> Vec<usize> {
+    let mut selected = Vec::with_capacity(capacity);
+    for &expert in required {
+        if !selected.contains(&expert) {
+            selected.push(expert);
+        }
+    }
+    let mut predicted = resident
+        .iter()
+        .copied()
+        .filter(|expert| !selected.contains(expert))
+        .collect::<Vec<_>>();
+    predicted.sort_unstable_by_key(|expert| std::cmp::Reverse(last_used[*expert]));
+    selected.extend(predicted.into_iter().take(capacity - selected.len()));
+    selected
 }
 
 fn top_k_routes(
@@ -258,6 +438,13 @@ mod tests {
     }
 
     #[test]
+    fn retains_recent_experts_as_prefetch_predictions() {
+        let selected = select_cache_ids(&[5, 2], &[1, 2, 3, 4], &[0, 3, 8, 7, 2, 9], 4);
+
+        assert_eq!(selected, [5, 2, 3, 1]);
+    }
+
+    #[test]
     #[ignore = "requires NANO_VLLM_TEST_GGUF to point to a sparse qwen35moe GGUF"]
     fn loads_real_cpu_moe_and_runs_forward() {
         let path = std::env::var("NANO_VLLM_TEST_GGUF").expect("NANO_VLLM_TEST_GGUF is not set");
@@ -265,7 +452,7 @@ mod tests {
         let config = Qwen35MoeConfig::from_gguf(&gguf).unwrap();
         let names = LayerTensorNames::new(0, config.layer_kind(0));
         let device = Default::default();
-        let moe = Moe::<CpuBackend>::load(&gguf, &names.moe, &config, &device).unwrap();
+        let mut moe = Moe::<CpuBackend>::load(&gguf, &names.moe, &config, &device).unwrap();
         let input = Tensor::<CpuBackend, 2>::zeros([1, config.hidden_size], &device);
         let output = moe.forward(input).unwrap();
 

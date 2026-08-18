@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::fs::File;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -30,6 +31,26 @@ pub struct TensorInfo {
     pub kind: GgmlType,
     pub offset: usize,
     pub byte_len: usize,
+}
+
+#[derive(Clone)]
+pub struct GgufTensorBytes {
+    data: Arc<Mmap>,
+    range: Range<usize>,
+}
+
+impl GgufTensorBytes {
+    pub fn as_slice(&self) -> &[u8] {
+        &self.data[self.range.clone()]
+    }
+
+    pub fn len(&self) -> usize {
+        self.range.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.range.is_empty()
+    }
 }
 
 impl GgufFile {
@@ -103,6 +124,18 @@ impl GgufFile {
     }
 
     pub fn tensor_data(&self, name: &str) -> Result<&[u8]> {
+        let range = self.tensor_range(name)?;
+        Ok(&self.data[range])
+    }
+
+    pub fn tensor_bytes(&self, name: &str) -> Result<GgufTensorBytes> {
+        Ok(GgufTensorBytes {
+            data: self.data.clone(),
+            range: self.tensor_range(name)?,
+        })
+    }
+
+    fn tensor_range(&self, name: &str) -> Result<Range<usize>> {
         let info = self.tensor_info(name)?;
         let start = self
             .data_offset
@@ -115,7 +148,7 @@ impl GgufFile {
             end <= self.data.len(),
             "GGUF tensor {name} extends past data"
         );
-        Ok(&self.data[start..end])
+        Ok(start..end)
     }
 
     pub fn metadata_contains(&self, key: &str) -> bool {
@@ -245,6 +278,10 @@ mod tests {
         assert_eq!(info.shape, vec![3, 2]);
         assert_eq!(info.kind, GgmlType::F32);
         assert_eq!(file.tensor_data("weight").unwrap().len(), 24);
+        let tensor_bytes = file.tensor_bytes("weight").unwrap();
+        drop(file);
+        assert_eq!(tensor_bytes.len(), 24);
+        assert_eq!(&tensor_bytes.as_slice()[..4], &1.0f32.to_le_bytes());
     }
 
     #[test]

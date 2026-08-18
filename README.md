@@ -61,10 +61,16 @@ Supported GGUF tensor types currently include:
 - `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`, `Q8_1`
 - `Q4K`, `Q5K`, `Q6K`, `Q8_0` packed CubeCL kernels for Qwen3.6 MoE
 
-Qwen3.6 MoE keeps packed experts in system RAM and runs the model trunk on CUDA.
-CUDA memory autotuning accounts for packed trunk weights, paged KV cache, and
-per-sequence Gated DeltaNet state. Prefix caching is disabled for this hybrid
-architecture so preempted sequences are recomputed safely.
+Qwen3.6 MoE keeps routed expert weights in the GGUF-backed system RAM mapping.
+Each layer maintains a compact CUDA LRU cache: current top-k experts are uploaded
+asynchronously, while spare slots retain recently used experts as prefetch
+predictions. Router and shared-expert weights remain on CUDA, so hidden states no
+longer make a CPU round trip at every layer. The default cache capacity is twice
+the model top-k and can be changed with `NANO_VLLM_EXPERT_CACHE_SLOTS`.
+
+CUDA memory autotuning accounts for resident weights, expert caches, paged KV
+cache, and per-sequence Gated DeltaNet state. Prefix caching is disabled for this
+hybrid architecture so preempted sequences are recomputed safely.
 
 If the GGUF directory does not contain `tokenizer.json`, set `NANO_VLLM_TOKENIZER_PATH` or pass `TOKENIZER=...` to the Taskfile benchmark task.
 

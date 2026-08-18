@@ -96,7 +96,7 @@ impl<B: QuantizedMatmulBackend<IntElem = i32> + GatedDeltaBackend> Qwen35MoeForC
     }
 
     pub fn forward(
-        &self,
+        &mut self,
         input_ids: Tensor<B, 1, Int>,
         positions: &Tensor<B, 1, Int>,
         cache: &mut Qwen35MoeCache<B>,
@@ -111,7 +111,7 @@ impl<B: QuantizedMatmulBackend<IntElem = i32> + GatedDeltaBackend> Qwen35MoeForC
             "hybrid model requires at least one sequence"
         );
         let mut hidden = self.embedding.embedding(input_ids);
-        for (layer_index, layer) in self.layers.iter().enumerate() {
+        for (layer_index, layer) in self.layers.iter_mut().enumerate() {
             if let Some(states) = &mut cache.gdn_states[layer_index] {
                 prepare_gdn_batch(
                     &mut cache.layers[layer_index],

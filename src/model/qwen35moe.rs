@@ -165,6 +165,19 @@ impl Qwen35MoeConfig {
     }
 }
 
+#[cfg(any(feature = "cpu", feature = "cuda"))]
+pub fn expert_cache_capacity(config: &Qwen35MoeConfig) -> Result<usize> {
+    let requested = match std::env::var("NANO_VLLM_EXPERT_CACHE_SLOTS") {
+        Ok(value) => value.parse::<usize>().with_context(|| {
+            format!("invalid NANO_VLLM_EXPERT_CACHE_SLOTS={value:?}; expected a positive integer")
+        })?,
+        Err(std::env::VarError::NotPresent) => 2 * config.num_experts_per_token,
+        Err(err) => anyhow::bail!("invalid NANO_VLLM_EXPERT_CACHE_SLOTS: {err}"),
+    };
+    ensure!(requested > 0, "expert cache must contain at least one slot");
+    Ok(requested.min(config.num_experts))
+}
+
 fn resolve_layer_kinds(
     recurrent_layers: Option<&[usize]>,
     num_hidden_layers: usize,

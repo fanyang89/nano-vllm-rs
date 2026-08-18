@@ -6,7 +6,6 @@ use super::gated_delta::cube::GatedDeltaBackend;
 use super::gated_delta::layer::{GatedDeltaCache, GatedDeltaNet};
 use super::moe::Moe;
 use super::{LayerKind, LayerTensorNames, Qwen35MoeConfig, TokenMixerTensorNames, f32_data};
-use crate::backend::CpuBackend;
 use crate::engine::kv_cache::KvCache;
 use crate::gguf::{GgmlType, GgufFile};
 use crate::quant::cube::QuantizedMatmulBackend;
@@ -50,7 +49,7 @@ pub struct DecoderLayer<B: QuantizedMatmulBackend<IntElem = i32> + GatedDeltaBac
     token_mixer: TokenMixer<B>,
     input_norm: Tensor<B, 1>,
     post_attention_norm: Tensor<B, 1>,
-    moe: Moe<CpuBackend>,
+    moe: Moe<B>,
     hidden_size: usize,
     rms_norm_eps: f64,
 }
@@ -82,14 +81,14 @@ impl<B: QuantizedMatmulBackend<IntElem = i32> + GatedDeltaBackend> DecoderLayer<
                 config.hidden_size,
                 device,
             )?,
-            moe: Moe::load(gguf, &names.moe, config, &Default::default())?,
+            moe: Moe::load(gguf, &names.moe, config, device)?,
             hidden_size: config.hidden_size,
             rms_norm_eps: config.rms_norm_eps,
         })
     }
 
     pub fn forward_decode(
-        &self,
+        &mut self,
         hidden: Tensor<B, 2>,
         positions: &Tensor<B, 1, Int>,
         cache: &mut LayerCache<B>,
@@ -126,7 +125,7 @@ impl<B: QuantizedMatmulBackend<IntElem = i32> + GatedDeltaBackend> DecoderLayer<
     }
 
     pub fn forward_prefill(
-        &self,
+        &mut self,
         hidden: Tensor<B, 2>,
         positions: &Tensor<B, 1, Int>,
         cache: &mut LayerCache<B>,
@@ -164,14 +163,13 @@ impl<B: QuantizedMatmulBackend<IntElem = i32> + GatedDeltaBackend> DecoderLayer<
         self.forward_moe(residual)
     }
 
-    fn forward_moe(&self, residual: Tensor<B, 2>) -> Result<Tensor<B, 2>> {
+    fn forward_moe(&mut self, residual: Tensor<B, 2>) -> Result<Tensor<B, 2>> {
         let moe_input = rms_norm(
             residual.clone(),
             self.post_attention_norm.clone(),
             self.rms_norm_eps,
         );
-        let moe_output = self.moe.forward(to_cpu(moe_input)?)?;
-        let moe_output = from_cpu(moe_output, &residual.device())?;
+        let moe_output = self.moe.forward(moe_input)?;
         Ok(residual + moe_output)
     }
 }
@@ -191,27 +189,6 @@ fn rms_norm<B: burn::tensor::backend::Backend>(
         .sqrt()
         .recip();
     (input * inv_rms * weight.cast(DType::F32).unsqueeze_dim::<2>(0)).cast(native_dtype)
-}
-
-fn to_cpu<B: burn::tensor::backend::Backend>(input: Tensor<B, 2>) -> Result<Tensor<CpuBackend, 2>> {
-    let shape = input.dims();
-    let data = input.cast(DType::F32).into_data().to_vec::<f32>()?;
-    Ok(Tensor::<CpuBackend, 2>::from_data(
-        TensorData::new(data, shape),
-        &Default::default(),
-    ))
-}
-
-fn from_cpu<B: burn::tensor::backend::Backend>(
-    input: Tensor<CpuBackend, 2>,
-    device: &B::Device,
-) -> Result<Tensor<B, 2>> {
-    let shape = input.dims();
-    let data = input.into_data().to_vec::<f32>()?;
-    Ok(
-        Tensor::<B, 2>::from_data(TensorData::new(data, shape), device)
-            .cast(<B::FloatElem as Element>::dtype()),
-    )
 }
 
 fn load_norm<B: burn::tensor::backend::Backend>(
@@ -239,6 +216,8 @@ fn load_norm<B: burn::tensor::backend::Backend>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "cpu")]
+    use crate::backend::CpuBackend;
 
     fn decode_context<B: burn::tensor::backend::Backend<IntElem = i32>>(
         device: &B::Device,
@@ -295,7 +274,7 @@ mod tests {
         let gguf = GgufFile::open(path).unwrap();
         let config = Qwen35MoeConfig::from_gguf(&gguf).unwrap();
         let device = Default::default();
-        let layer = DecoderLayer::<B>::load(&gguf, 0, &config, &device).unwrap();
+        let mut layer = DecoderLayer::<B>::load(&gguf, 0, &config, &device).unwrap();
         let hidden = Tensor::<B, 2>::zeros([1, config.hidden_size], &device);
         let positions = Tensor::<B, 1, Int>::zeros([1], &device);
         let mut cache = LayerCache::new(config.layer_kind(0), 1, 1, 16, &config, &device);
@@ -336,7 +315,7 @@ mod tests {
     #[cfg(feature = "cuda")]
     #[test]
     #[ignore = "requires NANO_VLLM_TEST_GGUF to point to a sparse qwen35moe GGUF"]
-    fn runs_real_cuda_decoder_layer_with_cpu_moe() {
+    fn runs_real_cuda_decoder_layer_with_cached_moe() {
         run_real_layer::<crate::backend::CudaBackend>();
     }
 }
