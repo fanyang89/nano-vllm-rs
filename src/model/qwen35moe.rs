@@ -16,6 +16,9 @@ pub mod decoder;
 #[cfg(any(feature = "cpu", feature = "cuda"))]
 pub mod full_attention;
 pub mod gated_delta;
+// This executor is intentionally isolated until the model integration selects it.
+#[allow(dead_code)]
+pub(crate) mod host_moe;
 #[cfg(any(feature = "cpu", feature = "cuda"))]
 pub mod moe;
 

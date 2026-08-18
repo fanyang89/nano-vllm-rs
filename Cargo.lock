@@ -3291,6 +3291,7 @@ dependencies = [
  "indicatif",
  "memmap2",
  "rand 0.10.2",
+ "rayon",
  "safetensors 0.8.0",
  "serde",
  "serde_json",

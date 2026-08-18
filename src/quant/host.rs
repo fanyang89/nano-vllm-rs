@@ -23,9 +23,35 @@ pub fn quantize_q8_k(values: &[f32]) -> Result<Vec<u8>> {
         .checked_div(Q8_K_BLOCK_VALUES)
         .and_then(|blocks| blocks.checked_mul(Q8_K_BLOCK_BYTES))
         .ok_or_else(|| anyhow::anyhow!("Q8_K byte size overflows"))?;
-    let mut output = Vec::with_capacity(capacity);
+    let mut output = vec![0; capacity];
+    quantize_q8_k_into(values, &mut output)?;
+    Ok(output)
+}
 
-    for values in values.chunks_exact(Q8_K_BLOCK_VALUES) {
+/// Quantizes into an exactly-sized caller-owned Q8_K buffer.
+pub(crate) fn quantize_q8_k_into(values: &[f32], output: &mut [u8]) -> Result<()> {
+    ensure!(
+        values.len().is_multiple_of(Q8_K_BLOCK_VALUES),
+        "Q8_K element count must be divisible by {Q8_K_BLOCK_VALUES}"
+    );
+    let expected_bytes = values
+        .len()
+        .checked_div(Q8_K_BLOCK_VALUES)
+        .and_then(|blocks| blocks.checked_mul(Q8_K_BLOCK_BYTES))
+        .ok_or_else(|| anyhow::anyhow!("Q8_K byte size overflows"))?;
+    ensure!(
+        output.len() == expected_bytes,
+        "Q8_K output byte size mismatch"
+    );
+    ensure!(
+        values.iter().all(|value| value.is_finite()),
+        "Q8_K input values must be finite"
+    );
+
+    for (values, output) in values
+        .chunks_exact(Q8_K_BLOCK_VALUES)
+        .zip(output.chunks_exact_mut(Q8_K_BLOCK_BYTES))
+    {
         let mut max = 0.0_f32;
         let mut amax = 0.0_f32;
         for &value in values {
@@ -37,44 +63,59 @@ pub fn quantize_q8_k(values: &[f32]) -> Result<Vec<u8>> {
         }
 
         if amax == 0.0 {
-            output.extend_from_slice(&0.0_f32.to_le_bytes());
-            output.resize(output.len() + Q8_K_BLOCK_VALUES, 0);
-            output.resize(output.len() + Q8_K_BLOCK_VALUES / 16 * 2, 0);
+            output.fill(0);
             continue;
         }
 
         let inverse_scale = -127.0 / max;
         let scale = 1.0 / inverse_scale;
-        output.extend_from_slice(&scale.to_le_bytes());
+        output[..4].copy_from_slice(&scale.to_le_bytes());
 
         let mut block_sums = [0_i16; Q8_K_BLOCK_VALUES / 16];
         for (index, &value) in values.iter().enumerate() {
             let quant = (inverse_scale * value).round_ties_even() as i32;
             let quant = quant.min(127) as i8;
-            output.push(quant as u8);
+            output[4 + index] = quant as u8;
             block_sums[index / 16] += quant as i16;
         }
 
-        for sum in block_sums {
-            output.extend_from_slice(&sum.to_le_bytes());
+        for (index, sum) in block_sums.into_iter().enumerate() {
+            let offset = 4 + Q8_K_BLOCK_VALUES + index * 2;
+            output[offset..offset + 2].copy_from_slice(&sum.to_le_bytes());
         }
     }
 
-    Ok(output)
+    Ok(())
 }
 
 /// Computes a scalar packed-weight dot product against reusable Q8_K activations.
 pub fn dot_qk_q8_k(kind: GgmlType, weights: &[u8], activations: &[u8]) -> Result<f32> {
-    match kind {
-        GgmlType::Q4K => dot_q4_k_q8_k(weights, activations),
-        GgmlType::Q5K => dot_q5_k_q8_k(weights, activations),
-        GgmlType::Q6K => dot_q6_k_q8_k(weights, activations),
+    let (block_bytes, name) = match kind {
+        GgmlType::Q4K => (Q4_K_BLOCK_BYTES, "Q4_K"),
+        GgmlType::Q5K => (Q5_K_BLOCK_BYTES, "Q5_K"),
+        GgmlType::Q6K => (Q6_K_BLOCK_BYTES, "Q6_K"),
         _ => bail!("unsupported Q8_K dot weight type: {kind:?}"),
+    };
+    validate_dot_blocks(weights, block_bytes, name, activations)?;
+    Ok(dot_qk_q8_k_unchecked(kind, weights, activations))
+}
+
+/// Computes a dot product after the caller has validated both packed row layouts.
+pub(crate) fn dot_qk_q8_k_unchecked(kind: GgmlType, weights: &[u8], activations: &[u8]) -> f32 {
+    match kind {
+        GgmlType::Q4K => dot_q4_k_q8_k_unchecked(weights, activations),
+        GgmlType::Q5K => dot_q5_k_q8_k_unchecked(weights, activations),
+        GgmlType::Q6K => dot_q6_k_q8_k_unchecked(weights, activations),
+        _ => unreachable!("packed expert kind was validated"),
     }
 }
 
 pub fn dot_q4_k_q8_k(weights: &[u8], activations: &[u8]) -> Result<f32> {
     validate_dot_blocks(weights, Q4_K_BLOCK_BYTES, "Q4_K", activations)?;
+    Ok(dot_q4_k_q8_k_unchecked(weights, activations))
+}
+
+fn dot_q4_k_q8_k_unchecked(weights: &[u8], activations: &[u8]) -> f32 {
     let mut result = 0.0;
 
     for (weight, activation) in weights
@@ -114,11 +155,15 @@ pub fn dot_q4_k_q8_k(weights: &[u8], activations: &[u8]) -> Result<f32> {
         result += activation_scale * (d * scaled_dot as f32 - dmin * min_dot as f32);
     }
 
-    Ok(result)
+    result
 }
 
 pub fn dot_q5_k_q8_k(weights: &[u8], activations: &[u8]) -> Result<f32> {
     validate_dot_blocks(weights, Q5_K_BLOCK_BYTES, "Q5_K", activations)?;
+    Ok(dot_q5_k_q8_k_unchecked(weights, activations))
+}
+
+fn dot_q5_k_q8_k_unchecked(weights: &[u8], activations: &[u8]) -> f32 {
     let mut result = 0.0;
 
     for (weight, activation) in weights
@@ -161,11 +206,15 @@ pub fn dot_q5_k_q8_k(weights: &[u8], activations: &[u8]) -> Result<f32> {
         result += activation_scale * (d * scaled_dot as f32 - dmin * min_dot as f32);
     }
 
-    Ok(result)
+    result
 }
 
 pub fn dot_q6_k_q8_k(weights: &[u8], activations: &[u8]) -> Result<f32> {
     validate_dot_blocks(weights, Q6_K_BLOCK_BYTES, "Q6_K", activations)?;
+    Ok(dot_q6_k_q8_k_unchecked(weights, activations))
+}
+
+fn dot_q6_k_q8_k_unchecked(weights: &[u8], activations: &[u8]) -> f32 {
     let mut result = 0.0;
 
     for (weight, activation) in weights
@@ -204,7 +253,7 @@ pub fn dot_q6_k_q8_k(weights: &[u8], activations: &[u8]) -> Result<f32> {
         result += d * activation_scale * scaled_dot as f32;
     }
 
-    Ok(result)
+    result
 }
 
 fn validate_dot_blocks(
@@ -318,8 +367,10 @@ mod tests {
 
     #[test]
     fn rejects_malformed_dot_block_lengths() {
+        type Dot = fn(&[u8], &[u8]) -> Result<f32>;
+
         let activation = vec![0; Q8_K_BLOCK_BYTES];
-        let cases: [(usize, fn(&[u8], &[u8]) -> Result<f32>); 3] = [
+        let cases: [(usize, Dot); 3] = [
             (Q4_K_BLOCK_BYTES, dot_q4_k_q8_k),
             (Q5_K_BLOCK_BYTES, dot_q5_k_q8_k),
             (Q6_K_BLOCK_BYTES, dot_q6_k_q8_k),
@@ -336,7 +387,7 @@ mod tests {
     fn dispatches_supported_weight_types() {
         let activation = vec![0; Q8_K_BLOCK_BYTES];
         assert_eq!(
-            dot_qk_q8_k(GgmlType::Q4K, &vec![0; Q4_K_BLOCK_BYTES], &activation).unwrap(),
+            dot_qk_q8_k(GgmlType::Q4K, &[0; Q4_K_BLOCK_BYTES], &activation).unwrap(),
             0.0
         );
         assert!(dot_qk_q8_k(GgmlType::Q8_0, &[], &[]).is_err());
