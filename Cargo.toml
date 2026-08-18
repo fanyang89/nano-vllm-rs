@@ -6,7 +6,7 @@ edition = "2024"
 [features]
 default = ["cpu"]
 cpu = ["burn-dispatch/ndarray", "dep:burn-cpu", "dep:burn-cubecl", "dep:cubecl"]
-cuda = ["burn-dispatch/cuda", "dep:burn-cuda", "dep:burn-cubecl", "dep:cubecl", "dep:cudarc"]
+cuda = ["burn-dispatch/cuda", "dep:burn-cpu", "dep:burn-cuda", "dep:burn-cubecl", "dep:cubecl", "dep:cudarc"]
 rocm = ["burn-dispatch/rocm", "dep:burn-rocm"]
 
 [dependencies]

@@ -14,6 +14,8 @@ pub mod full_attention;
 pub mod gated_delta;
 #[cfg(any(feature = "cpu", feature = "cuda"))]
 pub mod moe;
+#[cfg(any(feature = "cpu", feature = "cuda"))]
+pub mod decoder;
 
 const ARCHITECTURE: &str = "qwen35moe";
 

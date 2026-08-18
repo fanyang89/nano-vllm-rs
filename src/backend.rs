@@ -1,6 +1,6 @@
 use burn::tensor::backend::Backend;
 
-#[cfg(feature = "cpu")]
+#[cfg(any(feature = "cpu", feature = "cuda"))]
 pub type CpuBackend = burn_cpu::Cpu<f32, i32>;
 
 #[cfg(feature = "cuda")]
