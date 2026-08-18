@@ -1,5 +1,5 @@
 use std::env;
-use std::sync::{Mutex, OnceLock};
+use std::sync::OnceLock;
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use rayon::prelude::*;
@@ -177,6 +177,7 @@ struct PackedExpertSlice<'a> {
 }
 
 impl<'a> PackedExpertSlice<'a> {
+    #[cfg(test)]
     fn new(data: &'a [u8], kind: GgmlType, shape: [usize; 3], name: &str) -> Result<Self> {
         let [experts, rows, cols] = shape;
         ensure!(experts > 0, "{name} must contain at least one expert");
@@ -340,46 +341,61 @@ fn execute_slices(
     })?;
 
     let intermediate_q8_bytes = q8_row_bytes(intermediate_size)?;
-    output.fill(0.0);
-    let token_outputs = output
-        .chunks_exact_mut(hidden_size)
-        .map(Mutex::new)
-        .collect::<Vec<_>>();
+    let mut intermediate = vec![0.0; assignments.len() * intermediate_size];
     pool.install(|| {
-        assignments.par_iter().try_for_each(|assignment| {
-            let input = &quantized_input[assignment.token * input_q8_row_bytes
-                ..(assignment.token + 1) * input_q8_row_bytes];
-            let mut intermediate = vec![0.0; intermediate_size];
-            intermediate
-                .par_iter_mut()
-                .enumerate()
-                .for_each(|(row, value)| {
-                    let (gate, gate_kind, up, up_kind) =
-                        gate_up.rows(assignment.expert, row, intermediate_size);
-                    let gate = dot_qk_q8_k_unchecked(gate_kind, gate, input);
-                    let up = dot_qk_q8_k_unchecked(up_kind, up, input);
-                    *value = gate / (1.0 + (-gate).exp()) * up;
-                });
+        intermediate
+            .par_iter_mut()
+            .enumerate()
+            .for_each(|(index, value)| {
+                let assignment_index = index / intermediate_size;
+                let row = index % intermediate_size;
+                let assignment = &assignments[assignment_index];
+                let input = &quantized_input[assignment.token * input_q8_row_bytes
+                    ..(assignment.token + 1) * input_q8_row_bytes];
+                let (gate, gate_kind, up, up_kind) =
+                    gate_up.rows(assignment.expert, row, intermediate_size);
+                let gate = dot_qk_q8_k_unchecked(gate_kind, gate, input);
+                let up = dot_qk_q8_k_unchecked(up_kind, up, input);
+                *value = gate / (1.0 + (-gate).exp()) * up;
+            });
+    });
 
-            let mut quantized_intermediate = vec![0; intermediate_q8_bytes];
-            quantize_q8_k_into(&intermediate, &mut quantized_intermediate)?;
-            let mut token_output = token_outputs[assignment.token]
-                .lock()
-                .map_err(|_| anyhow!("host MoE output lock poisoned"))?;
-            token_output
-                .par_iter_mut()
-                .enumerate()
-                .for_each(|(row, output)| {
-                    *output += assignment.weight
-                        * dot_qk_q8_k_unchecked(
-                            down.kind,
-                            down.row(assignment.expert, row),
-                            &quantized_intermediate,
-                        );
-                });
-            Ok::<_, anyhow::Error>(())
-        })
-    })
+    let mut quantized_intermediate = vec![0; assignments.len() * intermediate_q8_bytes];
+    pool.install(|| {
+        intermediate
+            .par_chunks_exact(intermediate_size)
+            .zip(quantized_intermediate.par_chunks_exact_mut(intermediate_q8_bytes))
+            .try_for_each(|(values, packed)| quantize_q8_k_into(values, packed))
+    })?;
+
+    let mut assignments_by_token = vec![Vec::with_capacity(top_k); tokens];
+    for (index, assignment) in assignments.iter().enumerate() {
+        assignments_by_token[assignment.token].push(index);
+    }
+    pool.install(|| {
+        output
+            .par_iter_mut()
+            .enumerate()
+            .for_each(|(index, value)| {
+                let token = index / hidden_size;
+                let row = index % hidden_size;
+                *value = assignments_by_token[token]
+                    .iter()
+                    .map(|&assignment_index| {
+                        let assignment = &assignments[assignment_index];
+                        let input = &quantized_intermediate[assignment_index * intermediate_q8_bytes
+                            ..(assignment_index + 1) * intermediate_q8_bytes];
+                        assignment.weight
+                            * dot_qk_q8_k_unchecked(
+                                down.kind,
+                                down.row(assignment.expert, row),
+                                input,
+                            )
+                    })
+                    .sum();
+            });
+    });
+    Ok(())
 }
 
 fn group_assignments(
