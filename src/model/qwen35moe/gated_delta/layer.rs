@@ -1,12 +1,12 @@
-use anyhow::{Context, Result, ensure};
+use anyhow::{ensure, Context, Result};
 use burn::tensor::{
-    DType, Element, Tensor, TensorData,
     activation::{sigmoid, silu, softplus},
+    DType, Element, Tensor, TensorData,
 };
 
-use super::cube::{GatedDeltaBackend, causal_conv_step, recurrent_delta_step};
+use super::cube::{causal_conv_step, recurrent_delta_step, GatedDeltaBackend};
 use crate::gguf::{GgmlType, GgufFile};
-use crate::model::qwen35moe::{GgufLinear, Qwen35MoeConfig, TokenMixerTensorNames, f32_data};
+use crate::model::qwen35moe::{f32_data, GgufLinear, Qwen35MoeConfig, TokenMixerTensorNames};
 use crate::quant::cube::QuantizedMatmulBackend;
 
 #[derive(Clone)]
@@ -48,7 +48,7 @@ pub struct GatedDeltaNet<B: QuantizedMatmulBackend + GatedDeltaBackend> {
     output: GgufLinear<B>,
     conv_weight: Tensor<B, 2>,
     time_step_bias: Tensor<B, 1>,
-    decay_log: Tensor<B, 1>,
+    decay: Tensor<B, 1>,
     norm_weight: Tensor<B, 1>,
     num_key_heads: usize,
     num_value_heads: usize,
@@ -123,7 +123,7 @@ impl<B: QuantizedMatmulBackend + GatedDeltaBackend> GatedDeltaNet<B> {
                 config.linear_num_value_heads,
                 device,
             )?,
-            decay_log: load_f32_1d(gguf, decay, config.linear_num_value_heads, device)?,
+            decay: load_f32_1d(gguf, decay, config.linear_num_value_heads, device)?,
             norm_weight: load_f32_1d(gguf, norm, config.linear_head_dim, device)?,
             num_key_heads: config.linear_num_key_heads,
             num_value_heads: config.linear_num_value_heads,
@@ -159,7 +159,7 @@ impl<B: QuantizedMatmulBackend + GatedDeltaBackend> GatedDeltaNet<B> {
         let z = self.gate.forward(hidden.clone()).cast(DType::F32);
         let beta = sigmoid(self.beta.forward(hidden.clone()).cast(DType::F32));
         let alpha = self.alpha.forward(hidden).cast(DType::F32);
-        let decay = recurrent_decay(alpha, self.time_step_bias.clone(), self.decay_log.clone());
+        let decay = recurrent_decay(alpha, self.time_step_bias.clone(), self.decay.clone());
         let (mixed, conv) = causal_conv_step(mixed, self.conv_weight.clone(), cache.conv);
 
         let key_dim = self.num_key_heads * self.head_dim;
@@ -216,10 +216,9 @@ impl<B: QuantizedMatmulBackend + GatedDeltaBackend> GatedDeltaNet<B> {
 fn recurrent_decay<B: burn::tensor::backend::Backend>(
     alpha: Tensor<B, 2>,
     time_step_bias: Tensor<B, 1>,
-    decay_log: Tensor<B, 1>,
+    decay: Tensor<B, 1>,
 ) -> Tensor<B, 2> {
-    -(softplus(alpha + time_step_bias.unsqueeze_dim::<2>(0), 1.0)
-        * decay_log.exp().unsqueeze_dim::<2>(0))
+    softplus(alpha + time_step_bias.unsqueeze_dim::<2>(0), 1.0) * decay.unsqueeze_dim::<2>(0)
 }
 
 fn load_linear<B: QuantizedMatmulBackend>(
@@ -269,14 +268,13 @@ mod tests {
     use crate::model::qwen35moe::{LayerTensorNames, Qwen35MoeConfig};
 
     #[test]
-    fn computes_negative_exponential_recurrent_decay() {
+    fn applies_preconverted_gguf_recurrent_decay() {
         let device = Default::default();
         let alpha = Tensor::<CpuBackend, 2>::zeros([1, 1], &device).cast(DType::F32);
         let bias = Tensor::<CpuBackend, 1>::zeros([1], &device).cast(DType::F32);
-        let decay_log =
-            Tensor::<CpuBackend, 1>::from_data(TensorData::new(vec![2.0_f32.ln()], [1]), &device)
-                .cast(DType::F32);
-        let actual = recurrent_decay(alpha, bias, decay_log)
+        let decay = Tensor::<CpuBackend, 1>::from_data(TensorData::new(vec![-2.0], [1]), &device)
+            .cast(DType::F32);
+        let actual = recurrent_decay(alpha, bias, decay)
             .into_data()
             .to_vec::<f32>()
             .unwrap()[0];
