@@ -1,11 +1,11 @@
-use anyhow::{ensure, Result};
+use anyhow::{Result, ensure};
 use burn::tensor::activation::{sigmoid, silu};
 use burn::tensor::{DType, Element, Int, Tensor, TensorData};
 
 use crate::gguf::{GgmlType, GgufFile};
 use crate::model::qwen35moe::{
-    f32_data, load_packed_experts, ExpertGateUpTensorNames, GgufLinear, MoeTensorNames,
-    Qwen35MoeConfig,
+    ExpertGateUpTensorNames, GgufLinear, MoeTensorNames, Qwen35MoeConfig, f32_data,
+    load_packed_experts,
 };
 use crate::quant::cube::{PackedQuantizedExperts, PackedQuantizedWeight, QuantizedMatmulBackend};
 

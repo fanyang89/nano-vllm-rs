@@ -1,11 +1,11 @@
 use std::marker::PhantomData;
 use std::sync::{Arc, Mutex};
 
-use anyhow::{anyhow, ensure, Context, Result};
+use anyhow::{Context, Result, anyhow, ensure};
 use burn::tensor::activation::silu;
-use burn::tensor::{backend::Backend, DType, Element, Int, Tensor, TensorData};
+use burn::tensor::{DType, Element, Int, Tensor, TensorData, backend::Backend};
 use ggml_quants::{DataBlock, Quantize};
-use safetensors::{tensor::TensorView, Dtype, SafeTensors};
+use safetensors::{Dtype, SafeTensors, tensor::TensorView};
 
 use crate::config::ModelConfig;
 use crate::engine::kv_cache::KvCache;
@@ -420,7 +420,7 @@ fn silu_and_mul_2d<B: Backend>(x: &Tensor<B, 2>) -> Result<Tensor<B, 2>> {
     ensure!(dims.len() == 2, "silu_and_mul expects rank-2");
     let n = dims[0];
     let d2 = dims[1];
-    ensure!(d2 % 2 == 0, "silu_and_mul last dim must be even");
+    ensure!(d2.is_multiple_of(2), "silu_and_mul last dim must be even");
     let d = d2 / 2;
     let gate = x.clone().slice([0..n, 0..d]);
     let up = x.clone().slice([0..n, d..d2]);
@@ -709,7 +709,7 @@ where
         "GGUF tensor {key} quant block size mismatch"
     );
     ensure!(
-        elem_count % N == 0,
+        elem_count.is_multiple_of(N),
         "GGUF quant tensor {key} element count must be divisible by {N}"
     );
     let block_size = std::mem::size_of::<Blk>();

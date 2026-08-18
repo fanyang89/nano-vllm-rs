@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
-use anyhow::{ensure, Result};
-use burn::tensor::{backend::Backend, IndexingUpdateOp, Int, Tensor};
+use anyhow::{Result, ensure};
+use burn::tensor::{IndexingUpdateOp, Int, Tensor, backend::Backend};
 
 #[derive(Debug)]
 struct TailState<B: Backend> {
@@ -240,6 +240,7 @@ impl<B: Backend<IntElem = i32>> KvCache<B> {
                 ));
             }
 
+            #[allow(clippy::single_range_in_vec_init)]
             let prefix_slots = slot_indices.clone().slice([0..prefix_len]);
             let k = Tensor::<B, 3>::cat(
                 vec![

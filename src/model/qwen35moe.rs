@@ -3,7 +3,7 @@ use anyhow::{Context, Result, ensure};
 #[cfg(any(feature = "cpu", feature = "cuda"))]
 use burn::tensor::{Element, Tensor, TensorData};
 
-#[cfg(any(feature = "cpu", feature = "cuda"))]
+#[cfg(any(feature = "cpu", feature = "cuda", test))]
 use crate::gguf::GgmlType;
 use crate::gguf::GgufFile;
 #[cfg(any(feature = "cpu", feature = "cuda"))]
@@ -144,11 +144,13 @@ impl Qwen35MoeConfig {
             "qwen35moe layer type count mismatch"
         );
         ensure!(
-            self.num_attention_heads % self.num_key_value_heads == 0,
+            self.num_attention_heads
+                .is_multiple_of(self.num_key_value_heads),
             "attention head count must be divisible by KV head count"
         );
         ensure!(
-            self.linear_num_value_heads % self.linear_num_key_heads == 0,
+            self.linear_num_value_heads
+                .is_multiple_of(self.linear_num_key_heads),
             "linear attention value head count must be divisible by key head count"
         );
         ensure!(

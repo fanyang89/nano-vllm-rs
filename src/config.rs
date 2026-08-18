@@ -1,4 +1,4 @@
-use anyhow::{ensure, Context, Result};
+use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
 
@@ -183,7 +183,7 @@ impl EngineConfig {
             "max_num_batched_tokens must >= max_model_len"
         );
         ensure!(
-            config.kvcache_block_size % 256 == 0,
+            config.kvcache_block_size.is_multiple_of(256),
             "kvcache_block_size must be multiple of 256"
         );
 

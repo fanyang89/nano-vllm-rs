@@ -1,4 +1,4 @@
-use anyhow::{ensure, Result};
+use anyhow::{Result, ensure};
 
 #[cfg(any(feature = "cpu", feature = "cuda"))]
 pub mod cube;
@@ -112,16 +112,16 @@ impl GatedDeltaState {
 
             for value_index in 0..self.value_head_dim {
                 let mut remembered = 0.0;
-                for key_index in 0..self.key_head_dim {
+                for (key_index, key_value) in key_head.iter().copied().enumerate() {
                     let index = key_index * self.value_head_dim + value_index;
                     state[index] *= retention;
-                    remembered += state[index] * key_head[key_index] * key_norm;
+                    remembered += state[index] * key_value * key_norm;
                 }
                 let delta = (value[value_start + value_index] - remembered) * beta[head];
                 let mut mixed = 0.0;
-                for key_index in 0..self.key_head_dim {
+                for (key_index, key_value) in key_head.iter().copied().enumerate() {
                     let index = key_index * self.value_head_dim + value_index;
-                    state[index] += key_head[key_index] * key_norm * delta;
+                    state[index] += key_value * key_norm * delta;
                     mixed += state[index] * query_head[key_index] * query_norm;
                 }
                 output[value_start + value_index] = mixed * query_scale;

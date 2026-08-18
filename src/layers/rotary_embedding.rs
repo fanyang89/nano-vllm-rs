@@ -1,5 +1,5 @@
-use anyhow::{ensure, Result};
-use burn::tensor::{backend::Backend, DType, Element, Int, Tensor, TensorData};
+use anyhow::{Result, ensure};
+use burn::tensor::{DType, Element, Int, Tensor, TensorData, backend::Backend};
 
 pub struct RotaryEmbedding<B: Backend> {
     head_dim: usize,
@@ -32,7 +32,10 @@ impl<B: Backend> RotaryEmbedding<B> {
         device: &B::Device,
     ) -> Result<Self> {
         ensure!(rotary_dim > 0, "rotary_dim must be non-zero");
-        ensure!(rotary_dim % 2 == 0, "rotary_dim must be even for RoPE");
+        ensure!(
+            rotary_dim.is_multiple_of(2),
+            "rotary_dim must be even for RoPE"
+        );
         ensure!(rotary_dim <= head_dim, "rotary_dim exceeds head_dim");
         let half = rotary_dim / 2;
         let inv_freq: Vec<f32> = (0..half)

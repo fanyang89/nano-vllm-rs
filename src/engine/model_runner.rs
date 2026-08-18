@@ -1,5 +1,5 @@
 use anyhow::Result;
-use burn::tensor::{backend::Backend, Int, Tensor, TensorData};
+use burn::tensor::{Int, Tensor, TensorData, backend::Backend};
 
 use crate::backend::BackendMemoryKind;
 use crate::config::{EngineConfig, ModelConfig};
@@ -15,6 +15,8 @@ use crate::model::qwen35moe::gated_delta::cube::GatedDeltaBackend;
 use crate::quant::cube::QuantizedMatmulBackend;
 use crate::utils::context::AttentionContext;
 use crate::utils::profiler::{self, Scope};
+
+type PreparedInput<B> = (Tensor<B, 1, Int>, Tensor<B, 1, Int>, AttentionContext<B>);
 
 pub trait RunnableModel<B: Backend<IntElem = i32>>: Send {
     fn forward(
@@ -264,10 +266,7 @@ impl<B: ModelRunnerBackend> ModelRunner<B> {
         slots
     }
 
-    fn prepare_prefill(
-        &self,
-        seqs: &[&Sequence],
-    ) -> Result<(Tensor<B, 1, Int>, Tensor<B, 1, Int>, AttentionContext<B>)> {
+    fn prepare_prefill(&self, seqs: &[&Sequence]) -> Result<PreparedInput<B>> {
         let mut input_ids = Vec::new();
         let mut positions = Vec::new();
         let mut cu_seqlens_q = vec![0i32];
@@ -348,10 +347,7 @@ impl<B: ModelRunnerBackend> ModelRunner<B> {
         Ok((input_ids, positions, ctx))
     }
 
-    fn prepare_decode(
-        &self,
-        seqs: &[&Sequence],
-    ) -> Result<(Tensor<B, 1, Int>, Tensor<B, 1, Int>, AttentionContext<B>)> {
+    fn prepare_decode(&self, seqs: &[&Sequence]) -> Result<PreparedInput<B>> {
         let mut input_ids = Vec::new();
         let mut positions = Vec::new();
         let mut slot_mapping = Vec::new();
@@ -876,6 +872,7 @@ mod tests {
 }
 
 #[cfg(not(feature = "cuda"))]
+#[allow(clippy::extra_unused_type_parameters)]
 fn auto_tune_cuda_memory_plan<B: Backend + BackendMemoryKind>(
     _engine_config: &mut EngineConfig,
     _model_config: &ModelConfig,
@@ -884,6 +881,7 @@ fn auto_tune_cuda_memory_plan<B: Backend + BackendMemoryKind>(
 }
 
 #[cfg(not(feature = "cuda"))]
+#[allow(clippy::extra_unused_type_parameters)]
 fn log_engine_config<B: Backend + BackendMemoryKind>(
     engine_config: &EngineConfig,
     _model_config: &ModelConfig,
@@ -898,11 +896,13 @@ fn log_engine_config<B: Backend + BackendMemoryKind>(
 }
 
 #[cfg(not(feature = "cuda"))]
+#[allow(clippy::extra_unused_type_parameters)]
 fn guard_cuda_runtime_compatibility<B: BackendMemoryKind>() -> Result<()> {
     Ok(())
 }
 
 #[cfg(not(feature = "cuda"))]
+#[allow(clippy::extra_unused_type_parameters)]
 fn guard_cuda_memory_plan<B: Backend + BackendMemoryKind>(
     _engine_config: &EngineConfig,
     _model_config: &ModelConfig,

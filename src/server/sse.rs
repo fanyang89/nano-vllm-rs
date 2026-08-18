@@ -86,7 +86,7 @@ pub fn stream_events(
                     };
                     let json = serde_json::to_string(&chunk).unwrap();
                     yield Ok(Event::default().data(json));
-                    yield Ok(Event::default().data("[DONE]".to_string()));
+                    yield Ok(Event::default().data("[DONE]"));
                     break;
                 }
                 StreamEvent::Error(e) => {

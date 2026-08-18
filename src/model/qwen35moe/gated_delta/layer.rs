@@ -1,12 +1,12 @@
-use anyhow::{ensure, Context, Result};
+use anyhow::{Context, Result, ensure};
 use burn::tensor::{
-    activation::{sigmoid, silu, softplus},
     DType, Element, Tensor, TensorData,
+    activation::{sigmoid, silu, softplus},
 };
 
-use super::cube::{causal_conv_step, recurrent_delta_step, GatedDeltaBackend};
+use super::cube::{GatedDeltaBackend, causal_conv_step, recurrent_delta_step};
 use crate::gguf::{GgmlType, GgufFile};
-use crate::model::qwen35moe::{f32_data, GgufLinear, Qwen35MoeConfig, TokenMixerTensorNames};
+use crate::model::qwen35moe::{GgufLinear, Qwen35MoeConfig, TokenMixerTensorNames, f32_data};
 use crate::quant::cube::QuantizedMatmulBackend;
 
 #[derive(Clone)]

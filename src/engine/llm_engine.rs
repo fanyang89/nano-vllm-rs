@@ -11,7 +11,7 @@ use crate::backend::CpuBackend;
 use crate::backend::CudaBackend;
 #[cfg(feature = "rocm")]
 use crate::backend::RocmBackend;
-use crate::chat::{format_single_prompt, ChatFormat};
+use crate::chat::{ChatFormat, format_single_prompt};
 use crate::config::{EngineConfig, ModelConfig};
 use crate::engine::model_runner::{ModelRunner, ModelRunnerBackend};
 use crate::engine::scheduler::Scheduler;
@@ -38,6 +38,8 @@ pub struct GenerationOutput {
     pub text: String,
     pub token_ids: Vec<u32>,
 }
+
+type StepOutput = (Vec<(usize, Vec<u32>)>, i64, usize);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FinishReason {
@@ -108,7 +110,7 @@ impl LLMEngine {
             #[cfg(feature = "cpu")]
             RuntimeDevice::Cpu => Ok(Self::Cpu(LLMEngineImpl::<CpuBackend>::new(
                 model_path,
-                burn_cpu::CpuDevice::default(),
+                burn_cpu::CpuDevice,
             )?)),
             #[cfg(not(feature = "cpu"))]
             RuntimeDevice::Cpu => {
@@ -469,17 +471,17 @@ impl<B: ModelRunnerBackend> LLMEngineImpl<B> {
             .map_err(|e| anyhow::anyhow!("failed to load tokenizer: {e}"))?;
 
         let generation_config_path = model_dir.join("generation_config.json");
-        if let Ok(content) = std::fs::read_to_string(&generation_config_path) {
-            if let Ok(gen_cfg) = serde_json::from_str::<GenerationConfig>(&content) {
-                match gen_cfg.eos_token_id {
-                    Some(EosTokenId::Single(id)) => engine_config.eos_token_id = id,
-                    Some(EosTokenId::Multiple(ids)) => {
-                        if let Some(id) = ids.first().copied() {
-                            engine_config.eos_token_id = id;
-                        }
+        if let Ok(content) = std::fs::read_to_string(&generation_config_path)
+            && let Ok(gen_cfg) = serde_json::from_str::<GenerationConfig>(&content)
+        {
+            match gen_cfg.eos_token_id {
+                Some(EosTokenId::Single(id)) => engine_config.eos_token_id = id,
+                Some(EosTokenId::Multiple(ids)) => {
+                    if let Some(id) = ids.first().copied() {
+                        engine_config.eos_token_id = id;
                     }
-                    None => {}
                 }
+                None => {}
             }
         }
 
@@ -539,7 +541,7 @@ impl<B: ModelRunnerBackend> LLMEngineImpl<B> {
         Ok(())
     }
 
-    fn step(&mut self) -> Result<(Vec<(usize, Vec<u32>)>, i64, usize)> {
+    fn step(&mut self) -> Result<StepOutput> {
         let (seq_ids, is_prefill) = self.scheduler.schedule();
         let seq_refs: Vec<&Sequence> = seq_ids
             .iter()
@@ -708,11 +710,11 @@ impl<B: ModelRunnerBackend> LLMEngineImpl<B> {
                 pb.inc((generated_tokens as u64).min(remaining));
             }
 
-            if let Some(pb) = &pb {
-                if progress.is_some_and(|cfg| last_pb_update.elapsed() >= cfg.refresh_interval) {
-                    update_progress_message(pb, progress.expect("checked is_some"), &stats);
-                    last_pb_update = Instant::now();
-                }
+            if let Some(pb) = &pb
+                && progress.is_some_and(|cfg| last_pb_update.elapsed() >= cfg.refresh_interval)
+            {
+                update_progress_message(pb, progress.expect("checked is_some"), &stats);
+                last_pb_update = Instant::now();
             }
         }
 
@@ -808,11 +810,11 @@ impl<B: ModelRunnerBackend> LLMEngineImpl<B> {
                 pb.inc((generated_tokens as u64).min(remaining));
             }
 
-            if let Some(pb) = &pb {
-                if progress.is_some_and(|cfg| last_pb_update.elapsed() >= cfg.refresh_interval) {
-                    update_progress_message(pb, progress.expect("checked is_some"), &stats);
-                    last_pb_update = Instant::now();
-                }
+            if let Some(pb) = &pb
+                && progress.is_some_and(|cfg| last_pb_update.elapsed() >= cfg.refresh_interval)
+            {
+                update_progress_message(pb, progress.expect("checked is_some"), &stats);
+                last_pb_update = Instant::now();
             }
         }
 

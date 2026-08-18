@@ -1,12 +1,12 @@
 use std::collections::HashMap;
 
-use anyhow::{ensure, Context, Result};
+use anyhow::{Context, Result, ensure};
 use burn::tensor::{DType, Element, Int, Tensor, TensorData};
 
 use super::decoder::{DecoderLayer, LayerCache};
 use super::gated_delta::cube::GatedDeltaBackend;
 use super::gated_delta::layer::GatedDeltaCache;
-use super::{f32_data, GgufLinear, Qwen35MoeConfig};
+use super::{GgufLinear, Qwen35MoeConfig, f32_data};
 use crate::gguf::{GgmlType, GgufFile};
 use crate::quant::cube::QuantizedMatmulBackend;
 use crate::utils::context::AttentionContext;
@@ -233,7 +233,9 @@ fn store_gdn_batch<B: burn::tensor::backend::Backend<IntElem = i32>>(
         states.insert(
             seq_id,
             GatedDeltaCache {
+                #[allow(clippy::single_range_in_vec_init)]
                 conv: batch.conv.clone().slice([index..index + 1]),
+                #[allow(clippy::single_range_in_vec_init)]
                 recurrent: batch.recurrent.clone().slice([index..index + 1]),
             },
         );

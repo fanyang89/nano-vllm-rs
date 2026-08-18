@@ -3,7 +3,7 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use anyhow::{anyhow, ensure, Context, Result};
+use anyhow::{Context, Result, anyhow, ensure};
 pub use ggus::GGmlType as GgmlType;
 use ggus::{GGuf, GGufMetaDataValueType, GGufMetaMap, GGufMetaMapExt, GGufReader};
 use memmap2::{Mmap, MmapOptions};

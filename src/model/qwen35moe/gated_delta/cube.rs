@@ -1,9 +1,9 @@
-use burn::tensor::{ops::FloatTensor, DType, Shape, Tensor as BurnTensor, TensorPrimitive};
+use burn::tensor::{DType, Shape, Tensor as BurnTensor, TensorPrimitive, ops::FloatTensor};
 use burn_cubecl::{
-    kernel::into_contiguous, tensor::CubeTensor, BoolElement, CubeBackend, CubeRuntime,
-    FloatElement, IntElement,
+    BoolElement, CubeBackend, CubeRuntime, FloatElement, IntElement, kernel::into_contiguous,
+    tensor::CubeTensor,
 };
-use cubecl::{cube, prelude::*, CubeCount, CubeDim};
+use cubecl::{CubeCount, CubeDim, cube, prelude::*};
 
 pub trait GatedDeltaBackend: burn::tensor::backend::Backend {
     fn causal_conv_step(
@@ -14,6 +14,7 @@ pub trait GatedDeltaBackend: burn::tensor::backend::Backend {
         kernel_size: usize,
     ) -> (FloatTensor<Self>, FloatTensor<Self>);
 
+    #[allow(clippy::too_many_arguments)]
     fn recurrent_delta_step(
         query: FloatTensor<Self>,
         key: FloatTensor<Self>,
@@ -220,7 +221,7 @@ fn causal_conv_step_kernel(
     #[comptime] channels: usize,
     #[comptime] kernel_size: usize,
 ) {
-    let output_index = ABSOLUTE_POS as usize;
+    let output_index = ABSOLUTE_POS;
     if output_index >= output.len() {
         terminate!();
     }
@@ -252,7 +253,7 @@ fn recurrent_delta_step_kernel(
     #[comptime] value_head_dim: usize,
     epsilon: f32,
 ) {
-    let output_index = ABSOLUTE_POS as usize;
+    let output_index = ABSOLUTE_POS;
     if output_index >= output.len() {
         terminate!();
     }

@@ -50,6 +50,10 @@ impl Sequence {
         self.num_tokens
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.num_tokens == 0
+    }
+
     pub fn last_token(&self) -> u32 {
         self.token_ids[self.num_tokens - 1]
     }
@@ -67,7 +71,7 @@ impl Sequence {
     }
 
     pub fn num_blocks(&self) -> usize {
-        (self.num_tokens + self.block_size - 1) / self.block_size
+        self.num_tokens.div_ceil(self.block_size)
     }
 
     pub fn num_cached_blocks(&self) -> usize {

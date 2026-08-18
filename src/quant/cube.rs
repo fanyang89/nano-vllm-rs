@@ -1,13 +1,13 @@
-use anyhow::{ensure, Result};
+use anyhow::{Result, ensure};
 use burn::tensor::{
-    ops::{FloatTensor, IntTensor, IntTensorOps},
     Int, Shape, Tensor as BurnTensor, TensorData, TensorPrimitive,
+    ops::{FloatTensor, IntTensor, IntTensorOps},
 };
 use burn_cubecl::{
-    kernel::into_contiguous, tensor::CubeTensor, BoolElement, CubeBackend, CubeRuntime,
-    FloatElement, IntElement,
+    BoolElement, CubeBackend, CubeRuntime, FloatElement, IntElement, kernel::into_contiguous,
+    tensor::CubeTensor,
 };
-use cubecl::{cube, frontend::FloatBits, prelude::*, CubeCount, CubeDim};
+use cubecl::{CubeCount, CubeDim, cube, frontend::FloatBits, prelude::*};
 use half::f16 as Half;
 
 use super::{
@@ -419,7 +419,7 @@ fn q4_k_matvec_kernel<F: Float>(
     #[comptime] rows: usize,
     #[comptime] cols: usize,
 ) {
-    let output_index = ABSOLUTE_POS as usize;
+    let output_index = ABSOLUTE_POS;
     if output_index >= output.len() {
         terminate!();
     }
@@ -485,7 +485,7 @@ fn q5_k_matvec_kernel<F: Float>(
     #[comptime] rows: usize,
     #[comptime] cols: usize,
 ) {
-    let output_index = ABSOLUTE_POS as usize;
+    let output_index = ABSOLUTE_POS;
     if output_index >= output.len() {
         terminate!();
     }
@@ -557,7 +557,7 @@ fn q8_0_matvec_kernel<F: Float>(
     #[comptime] rows: usize,
     #[comptime] cols: usize,
 ) {
-    let output_index = ABSOLUTE_POS as usize;
+    let output_index = ABSOLUTE_POS;
     if output_index >= output.len() {
         terminate!();
     }
@@ -603,7 +603,7 @@ fn q6_k_matvec_kernel<F: Float>(
     #[comptime] rows: usize,
     #[comptime] cols: usize,
 ) {
-    let output_index = ABSOLUTE_POS as usize;
+    let output_index = ABSOLUTE_POS;
     if output_index >= output.len() {
         terminate!();
     }
@@ -661,7 +661,7 @@ fn q4_k_embedding_kernel<F: Float, I: cubecl::frontend::Int>(
     #[comptime] rows: usize,
     #[comptime] cols: usize,
 ) {
-    let output_index = ABSOLUTE_POS as usize;
+    let output_index = ABSOLUTE_POS;
     if output_index >= output.len() {
         terminate!();
     }
@@ -682,7 +682,7 @@ fn q5_k_embedding_kernel<F: Float, I: cubecl::frontend::Int>(
     #[comptime] rows: usize,
     #[comptime] cols: usize,
 ) {
-    let output_index = ABSOLUTE_POS as usize;
+    let output_index = ABSOLUTE_POS;
     if output_index >= output.len() {
         terminate!();
     }
@@ -703,7 +703,7 @@ fn q6_k_embedding_kernel<F: Float, I: cubecl::frontend::Int>(
     #[comptime] rows: usize,
     #[comptime] cols: usize,
 ) {
-    let output_index = ABSOLUTE_POS as usize;
+    let output_index = ABSOLUTE_POS;
     if output_index >= output.len() {
         terminate!();
     }
@@ -724,7 +724,7 @@ fn q8_0_embedding_kernel<F: Float, I: cubecl::frontend::Int>(
     #[comptime] rows: usize,
     #[comptime] cols: usize,
 ) {
-    let output_index = ABSOLUTE_POS as usize;
+    let output_index = ABSOLUTE_POS;
     if output_index >= output.len() {
         terminate!();
     }
@@ -747,7 +747,7 @@ fn q4_k_expert_matmul_kernel<F: Float, I: cubecl::frontend::Int>(
     #[comptime] rows: usize,
     #[comptime] cols: usize,
 ) {
-    let output_index = ABSOLUTE_POS as usize;
+    let output_index = ABSOLUTE_POS;
     if output_index >= output.len() {
         terminate!();
     }
@@ -772,7 +772,7 @@ fn q5_k_expert_matmul_kernel<F: Float, I: cubecl::frontend::Int>(
     #[comptime] rows: usize,
     #[comptime] cols: usize,
 ) {
-    let output_index = ABSOLUTE_POS as usize;
+    let output_index = ABSOLUTE_POS;
     if output_index >= output.len() {
         terminate!();
     }
@@ -797,7 +797,7 @@ fn q8_0_expert_matmul_kernel<F: Float, I: cubecl::frontend::Int>(
     #[comptime] rows: usize,
     #[comptime] cols: usize,
 ) {
-    let output_index = ABSOLUTE_POS as usize;
+    let output_index = ABSOLUTE_POS;
     if output_index >= output.len() {
         terminate!();
     }
@@ -822,7 +822,7 @@ fn q6_k_expert_matmul_kernel<F: Float, I: cubecl::frontend::Int>(
     #[comptime] rows: usize,
     #[comptime] cols: usize,
 ) {
-    let output_index = ABSOLUTE_POS as usize;
+    let output_index = ABSOLUTE_POS;
     if output_index >= output.len() {
         terminate!();
     }

@@ -165,7 +165,7 @@ impl BlockManager {
             let free_id = self.free_block_ids[0];
             self.allocate_block(free_id);
             seq.block_table.push(free_id);
-        } else if seq.len() % self.block_size == 0 {
+        } else if seq.len().is_multiple_of(self.block_size) {
             // Block is now full, compute hash
             assert!(last_block.hash.is_none());
             let token_ids = seq.block(seq.num_blocks() - 1).to_vec();
@@ -230,7 +230,7 @@ mod tests {
         let mut seq2 = make_seq(vec![1, 2, 3, 4, 7, 8], block_size);
         bm.allocate(&mut seq2);
         assert_eq!(seq2.num_cached_tokens, 4); // first block is cached
-                                               // seq2's first block should be the same as seq1's
+        // seq2's first block should be the same as seq1's
         assert_eq!(seq1.block_table[0], seq2.block_table[0]);
     }
 

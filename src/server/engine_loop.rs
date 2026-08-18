@@ -28,9 +28,7 @@ pub struct CompletionResult {
 #[derive(Debug)]
 pub enum StreamEvent {
     Delta(String),
-    Done {
-        finish_reason: Option<FinishReason>,
-    },
+    Done { finish_reason: Option<FinishReason> },
     Error(String),
 }
 
