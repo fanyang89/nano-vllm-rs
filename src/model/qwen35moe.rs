@@ -1,6 +1,13 @@
 use anyhow::{Context, Result, ensure};
 
+#[cfg(any(feature = "cpu", feature = "cuda"))]
+use burn::tensor::{Element, Tensor, TensorData};
+
+#[cfg(any(feature = "cpu", feature = "cuda"))]
+use crate::gguf::GgmlType;
 use crate::gguf::GgufFile;
+#[cfg(any(feature = "cpu", feature = "cuda"))]
+use crate::quant::cube::{PackedQuantizedExperts, PackedQuantizedWeight, QuantizedMatmulBackend};
 
 const ARCHITECTURE: &str = "qwen35moe";
 
@@ -291,6 +298,98 @@ impl LayerTensorNames {
     }
 }
 
+#[cfg(any(feature = "cpu", feature = "cuda"))]
+#[derive(Clone)]
+pub enum GgufLinear<B: QuantizedMatmulBackend> {
+    Dense(Tensor<B, 2>),
+    Packed(PackedQuantizedWeight<B>),
+}
+
+#[cfg(any(feature = "cpu", feature = "cuda"))]
+impl<B: QuantizedMatmulBackend> GgufLinear<B> {
+    pub fn load(gguf: &GgufFile, name: &str, device: &B::Device) -> Result<Self> {
+        let info = gguf.tensor_info(name)?;
+        ensure!(
+            info.shape.len() == 2,
+            "GGUF linear tensor {name} must have rank 2"
+        );
+        let rows = info.shape[0];
+        let cols = info.shape[1];
+        match info.kind {
+            GgmlType::Q4K | GgmlType::Q8_0 => Ok(Self::Packed(
+                PackedQuantizedWeight::new(
+                    gguf.tensor_data(name)?.to_vec(),
+                    info.kind,
+                    rows,
+                    cols,
+                    device,
+                )
+                .with_context(|| format!("failed to load packed GGUF linear tensor {name}"))?,
+            )),
+            GgmlType::F32 => {
+                let data = f32_data(gguf.tensor_data(name)?, rows * cols, name)?;
+                let dtype = <B::FloatElem as Element>::dtype();
+                Ok(Self::Dense(
+                    Tensor::<B, 2>::from_data(TensorData::new(data, [rows, cols]), device)
+                        .cast(dtype),
+                ))
+            }
+            kind => anyhow::bail!(
+                "unsupported qwen35moe linear tensor type for {name}: {kind:?}; expected F32, Q4K, or Q8_0"
+            ),
+        }
+    }
+
+    pub fn forward(&self, input: Tensor<B, 2>) -> Tensor<B, 2> {
+        match self {
+            Self::Dense(weight) => input.matmul(weight.clone().transpose()),
+            Self::Packed(weight) => weight.matmul(input),
+        }
+    }
+}
+
+#[cfg(any(feature = "cpu", feature = "cuda"))]
+pub fn load_packed_experts<B: QuantizedMatmulBackend>(
+    gguf: &GgufFile,
+    name: &str,
+    expected_shape: [usize; 3],
+    device: &B::Device,
+) -> Result<PackedQuantizedExperts<B>> {
+    let info = gguf.tensor_info(name)?;
+    ensure!(
+        info.shape == expected_shape,
+        "GGUF expert tensor {name} shape mismatch: expected {expected_shape:?}, found {:?}",
+        info.shape
+    );
+    ensure!(
+        matches!(info.kind, GgmlType::Q4K | GgmlType::Q8_0),
+        "unsupported packed expert tensor type for {name}: {:?}",
+        info.kind
+    );
+    let [experts, rows, cols] = expected_shape;
+    PackedQuantizedExperts::new(
+        gguf.tensor_data(name)?.to_vec(),
+        info.kind,
+        experts,
+        rows,
+        cols,
+        device,
+    )
+    .with_context(|| format!("failed to load packed GGUF expert tensor {name}"))
+}
+
+#[cfg(any(feature = "cpu", feature = "cuda"))]
+fn f32_data(data: &[u8], element_count: usize, name: &str) -> Result<Vec<f32>> {
+    ensure!(
+        data.len() == element_count * size_of::<f32>(),
+        "F32 GGUF tensor {name} byte size mismatch"
+    );
+    Ok(data
+        .chunks_exact(size_of::<f32>())
+        .map(|bytes| f32::from_le_bytes(bytes.try_into().unwrap()))
+        .collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -358,6 +457,14 @@ mod tests {
                 key_norm: "blk.3.attn_k_norm.weight".into(),
             }
         );
+    }
+
+    #[cfg(any(feature = "cpu", feature = "cuda"))]
+    #[test]
+    fn decodes_little_endian_f32_tensor_data() {
+        let bytes = [1.5f32.to_le_bytes(), (-2.0f32).to_le_bytes()].concat();
+        assert_eq!(f32_data(&bytes, 2, "test.weight").unwrap(), [1.5, -2.0]);
+        assert!(f32_data(&bytes, 3, "test.weight").is_err());
     }
 
     #[test]
