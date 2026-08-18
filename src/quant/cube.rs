@@ -16,6 +16,9 @@ use super::{
 };
 use crate::gguf::GgmlType;
 
+const Q8_0_BATCH_ROWS_PER_CUBE: usize = 4;
+const Q8_0_BATCH_TOKENS_PER_CUBE: usize = 4;
+
 pub trait QuantizedMatmulBackend: burn::tensor::backend::Backend {
     type PackedWeight: Clone;
 
@@ -248,18 +251,42 @@ impl<R: CubeRuntime, F: FloatElement, I: IntElement, BT: BoolElement> QuantizedM
                         cols,
                     )
                 } else {
-                    let cube_dim = CubeDim::new_1d(Q8_0_BLOCK_VALUES as u32);
-                    let cube_count = CubeCount::Static(output_elements as u32, 1, 1);
-                    q8_0_matvec_plane_kernel::launch::<F, R>(
-                        &input.client,
-                        cube_count,
-                        cube_dim,
-                        weight.clone().into_tensor_arg(),
-                        input.clone().into_tensor_arg(),
-                        output.clone().into_tensor_arg(),
-                        rows,
-                        cols,
-                    )
+                    let tokens = output_elements / rows;
+                    if tokens == 1 {
+                        let cube_dim = CubeDim::new_1d(Q8_0_BLOCK_VALUES as u32);
+                        let cube_count = CubeCount::Static(output_elements as u32, 1, 1);
+                        q8_0_matvec_plane_kernel::launch::<F, R>(
+                            &input.client,
+                            cube_count,
+                            cube_dim,
+                            weight.clone().into_tensor_arg(),
+                            input.clone().into_tensor_arg(),
+                            output.clone().into_tensor_arg(),
+                            rows,
+                            cols,
+                        )
+                    } else {
+                        let cube_dim = CubeDim::new_2d(
+                            Q8_0_BLOCK_VALUES as u32,
+                            Q8_0_BATCH_ROWS_PER_CUBE as u32,
+                        );
+                        let cube_count = CubeCount::Static(
+                            rows.div_ceil(Q8_0_BATCH_ROWS_PER_CUBE) as u32,
+                            tokens.div_ceil(Q8_0_BATCH_TOKENS_PER_CUBE) as u32,
+                            1,
+                        );
+                        q8_0_matmul_tiled_kernel::launch::<F, R>(
+                            &input.client,
+                            cube_count,
+                            cube_dim,
+                            weight.clone().into_tensor_arg(),
+                            input.clone().into_tensor_arg(),
+                            output.clone().into_tensor_arg(),
+                            rows,
+                            cols,
+                            tokens,
+                        )
+                    }
                 }
             }
             GgmlType::Q6K => q6_k_matvec_kernel::launch::<F, R>(
@@ -610,6 +637,58 @@ fn q8_0_matvec_plane_kernel<F: Float>(
     let sum = plane_sum(sum);
     if UNIT_POS_X == 0 {
         output[output_index] = F::cast_from(sum);
+    }
+}
+
+#[cube(launch)]
+fn q8_0_matmul_tiled_kernel<F: Float>(
+    weight: &Tensor<u8>,
+    input: &Tensor<F>,
+    output: &mut Tensor<F>,
+    #[comptime] rows: usize,
+    #[comptime] cols: usize,
+    #[comptime] tokens: usize,
+) {
+    let row = CUBE_POS_X as usize * Q8_0_BATCH_ROWS_PER_CUBE + UNIT_POS_Y as usize;
+    if row >= rows {
+        terminate!();
+    }
+    let token = CUBE_POS_Y as usize * Q8_0_BATCH_TOKENS_PER_CUBE;
+    let row_offset = row * cols / Q8_0_BLOCK_VALUES * Q8_0_BLOCK_BYTES;
+    let mut sum0 = 0.0f32;
+    let mut sum1 = 0.0f32;
+    let mut sum2 = 0.0f32;
+    let mut sum3 = 0.0f32;
+    let mut col = UNIT_POS_X as usize;
+    while col < cols {
+        let value = q8_0_value(weight, row_offset, col);
+        sum0 += value * f32::cast_from(input[token * cols + col]);
+        if token + 1 < tokens {
+            sum1 += value * f32::cast_from(input[(token + 1) * cols + col]);
+        }
+        if token + 2 < tokens {
+            sum2 += value * f32::cast_from(input[(token + 2) * cols + col]);
+        }
+        if token + 3 < tokens {
+            sum3 += value * f32::cast_from(input[(token + 3) * cols + col]);
+        }
+        col += Q8_0_BLOCK_VALUES;
+    }
+    sum0 = plane_sum(sum0);
+    sum1 = plane_sum(sum1);
+    sum2 = plane_sum(sum2);
+    sum3 = plane_sum(sum3);
+    if UNIT_POS_X == 0 {
+        output[token * rows + row] = F::cast_from(sum0);
+        if token + 1 < tokens {
+            output[(token + 1) * rows + row] = F::cast_from(sum1);
+        }
+        if token + 2 < tokens {
+            output[(token + 2) * rows + row] = F::cast_from(sum2);
+        }
+        if token + 3 < tokens {
+            output[(token + 3) * rows + row] = F::cast_from(sum3);
+        }
     }
 }
 
@@ -1133,6 +1212,7 @@ mod cuda_tests {
 
     #[test]
     fn cube_cuda_q8_0_matmul_matches_reference() {
+        let tokens = 5;
         let rows = 2;
         let cols = 64;
         let mut data = vec![0; rows * cols / Q8_0_BLOCK_VALUES * Q8_0_BLOCK_BYTES];
@@ -1143,7 +1223,7 @@ mod cuda_tests {
                 *quant = (index as i8 - 16) as u8;
             }
         }
-        let input: Vec<f32> = (0..2 * cols)
+        let input: Vec<f32> = (0..tokens * cols)
             .map(|index| index as i32 % 13 - 6)
             .map(|value| value as f32 * 0.25)
             .collect();
@@ -1157,13 +1237,13 @@ mod cuda_tests {
                 .unwrap();
         let actual = weight
             .matmul(BurnTensor::from_data(
-                TensorData::new(input, [2, cols]),
+                TensorData::new(input, [tokens, cols]),
                 &device,
             ))
             .into_data();
 
         actual.assert_approx_eq::<f32>(
-            &TensorData::new(expected, [2, rows]),
+            &TensorData::new(expected, [tokens, rows]),
             Tolerance::absolute(1.0),
         );
     }
