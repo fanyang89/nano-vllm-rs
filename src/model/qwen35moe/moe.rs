@@ -83,6 +83,10 @@ impl<B: QuantizedMatmulBackend<IntElem = i32>> Moe<B> {
         };
         let device = input.device();
         let native_dtype = <B::FloatElem as Element>::dtype();
+        let shared = self.shared_expert_down.forward(
+            silu(self.shared_expert_gate.forward(input.clone()))
+                * self.shared_expert_up.forward(input.clone()),
+        ) * sigmoid(self.shared_gate.forward(input));
         let mut routed_output = vec![0.0; tokens * self.hidden_size];
         {
             let _scope = Scope::new("moe_host_experts");
@@ -99,10 +103,6 @@ impl<B: QuantizedMatmulBackend<IntElem = i32>> Moe<B> {
         )
         .cast(native_dtype);
 
-        let shared = self.shared_expert_down.forward(
-            silu(self.shared_expert_gate.forward(input.clone()))
-                * self.shared_expert_up.forward(input.clone()),
-        ) * sigmoid(self.shared_gate.forward(input));
         Ok(routed_sum + shared)
     }
 }
