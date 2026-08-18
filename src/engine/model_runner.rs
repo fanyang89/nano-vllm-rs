@@ -1,5 +1,5 @@
 use anyhow::Result;
-use burn::tensor::{Int, Tensor, TensorData, backend::Backend};
+use burn::tensor::{backend::Backend, Int, Tensor, TensorData};
 
 use crate::backend::BackendMemoryKind;
 use crate::config::{EngineConfig, ModelConfig};

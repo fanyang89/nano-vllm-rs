@@ -13,7 +13,7 @@ use crate::backend::CpuBackend;
 use crate::backend::CudaBackend;
 #[cfg(feature = "rocm")]
 use crate::backend::RocmBackend;
-use crate::chat::{ChatFormat, format_single_prompt};
+use crate::chat::{format_single_prompt, ChatFormat};
 use crate::config::{EngineConfig, ModelConfig};
 use crate::engine::model_runner::ModelRunner;
 use crate::engine::scheduler::Scheduler;
@@ -332,9 +332,13 @@ impl LLMEngine {
             #[cfg(feature = "cpu")]
             Self::Cpu(engine) => engine.add_formatted_request_returning_id(prompt, sampling_params),
             #[cfg(feature = "cuda")]
-            Self::Cuda(engine) => engine.add_formatted_request_returning_id(prompt, sampling_params),
+            Self::Cuda(engine) => {
+                engine.add_formatted_request_returning_id(prompt, sampling_params)
+            }
             #[cfg(feature = "rocm")]
-            Self::Rocm(engine) => engine.add_formatted_request_returning_id(prompt, sampling_params),
+            Self::Rocm(engine) => {
+                engine.add_formatted_request_returning_id(prompt, sampling_params)
+            }
         }
     }
 
