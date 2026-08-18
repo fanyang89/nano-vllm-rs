@@ -38,7 +38,7 @@ impl ChatFormat {
         };
 
         match model_config.model_type.as_deref() {
-            Some("qwen3") => Self::Qwen3,
+            Some("qwen3" | "qwen35moe") => Self::Qwen3,
             Some("qwen2") if template.contains("<think>") => Self::Qwen3,
             Some("qwen2") => Self::Qwen2,
             _ => Self::Plain,
@@ -228,6 +228,15 @@ mod tests {
                 &config,
                 Some("<|im_start|>assistant\n<think>\n\n</think>\n\n")
             ),
+            ChatFormat::Qwen3
+        );
+    }
+
+    #[test]
+    fn qwen35moe_with_chat_template_uses_qwen3_format() {
+        let config = qwen_model_config("qwen35moe");
+        assert_eq!(
+            ChatFormat::from_model_config_and_template(&config, Some("<|im_start|>assistant\n")),
             ChatFormat::Qwen3
         );
     }
