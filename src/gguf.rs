@@ -1,15 +1,26 @@
 use std::collections::HashMap;
+use std::fs::File;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-use anyhow::{Context, Result, anyhow, ensure};
+use anyhow::{anyhow, ensure, Context, Result};
 pub use ggus::GGmlType as GgmlType;
-use ggus::{GGuf, GGufMetaMapExt};
+use ggus::{GGuf, GGufMetaDataValueType, GGufMetaMap, GGufMetaMapExt, GGufReader};
+use memmap2::{Mmap, MmapOptions};
 
 pub struct GgufFile {
     path: PathBuf,
-    _data: &'static [u8],
-    file: GGuf<'static>,
+    data: Arc<Mmap>,
+    data_offset: usize,
+    metadata: HashMap<String, MetadataInfo>,
     tensors: HashMap<String, TensorInfo>,
+}
+
+#[derive(Debug, Clone)]
+struct MetadataInfo {
+    kind: GGufMetaDataValueType,
+    offset: usize,
+    byte_len: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -24,29 +35,55 @@ pub struct TensorInfo {
 impl GgufFile {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
-        let bytes = std::fs::read(path)
-            .with_context(|| format!("failed to read GGUF file {}", path.display()))?;
-        let data: &'static [u8] = Box::leak(bytes.into_boxed_slice());
-        let file = GGuf::new(data).map_err(|err| anyhow!("failed to parse GGUF: {err:?}"))?;
+        let file = File::open(path)
+            .with_context(|| format!("failed to open GGUF file {}", path.display()))?;
+        // The mapping is read-only and remains owned by GgufFile for every stored byte range.
+        let data = Arc::new(
+            unsafe { MmapOptions::new().map(&file) }
+                .with_context(|| format!("failed to mmap GGUF file {}", path.display()))?,
+        );
 
-        let mut tensors = HashMap::with_capacity(file.tensors.len());
-        for (name, meta) in &file.tensors {
-            let info = meta.to_info();
-            let shape = logical_shape(info.shape())?;
-            let tensor_info = TensorInfo {
-                name: (*name).to_string(),
-                shape,
-                kind: info.ty(),
-                offset: info.offset(),
-                byte_len: info.nbytes(),
-            };
-            tensors.insert((*name).to_string(), tensor_info);
-        }
+        let (data_offset, metadata, tensors) = {
+            let parsed =
+                GGuf::new(&data).map_err(|err| anyhow!("failed to parse GGUF: {err:?}"))?;
+            let base = data.as_ptr() as usize;
+            let data_offset = parsed.data.as_ptr() as usize - base;
+
+            let mut metadata = HashMap::with_capacity(parsed.meta_kvs.len());
+            for (name, value) in &parsed.meta_kvs {
+                let bytes = value.value_bytes();
+                let offset = bytes.as_ptr() as usize - base;
+                metadata.insert(
+                    (*name).to_string(),
+                    MetadataInfo {
+                        kind: value.ty(),
+                        offset,
+                        byte_len: bytes.len(),
+                    },
+                );
+            }
+
+            let mut tensors = HashMap::with_capacity(parsed.tensors.len());
+            for (name, meta) in &parsed.tensors {
+                let info = meta.to_info();
+                let shape = logical_shape(info.shape())?;
+                let tensor_info = TensorInfo {
+                    name: (*name).to_string(),
+                    shape,
+                    kind: info.ty(),
+                    offset: info.offset(),
+                    byte_len: info.nbytes(),
+                };
+                tensors.insert((*name).to_string(), tensor_info);
+            }
+            (data_offset, metadata, tensors)
+        };
 
         Ok(Self {
             path: path.to_path_buf(),
-            _data: data,
-            file,
+            data,
+            data_offset,
+            metadata,
             tensors,
         })
     }
@@ -67,39 +104,88 @@ impl GgufFile {
 
     pub fn tensor_data(&self, name: &str) -> Result<&[u8]> {
         let info = self.tensor_info(name)?;
-        let start = info.offset;
+        let start = self
+            .data_offset
+            .checked_add(info.offset)
+            .ok_or_else(|| anyhow!("GGUF tensor {name} byte offset overflows"))?;
         let end = start
             .checked_add(info.byte_len)
             .ok_or_else(|| anyhow!("GGUF tensor {name} byte range overflows"))?;
         ensure!(
-            end <= self.file.data.len(),
+            end <= self.data.len(),
             "GGUF tensor {name} extends past data"
         );
-        Ok(&self.file.data[start..end])
+        Ok(&self.data[start..end])
     }
 
     pub fn metadata_contains(&self, key: &str) -> bool {
-        self.file.meta_kvs.contains_key(key)
+        self.metadata.contains_key(key)
     }
 
     pub fn metadata_str(&self, key: &str) -> Option<&str> {
-        self.file.get_str(key).ok()
+        self.get_str(key).ok()
     }
 
     pub fn metadata_usize_any(&self, keys: &[&str]) -> Option<usize> {
-        keys.iter().find_map(|key| self.file.get_usize(key).ok())
+        keys.iter().find_map(|key| self.get_usize(key).ok())
     }
 
     pub fn metadata_u32(&self, key: &str) -> Option<u32> {
-        self.file.get_u32(key).ok()
+        self.get_u32(key).ok()
     }
 
     pub fn metadata_f64(&self, key: &str) -> Option<f64> {
-        self.file.get_f32(key).ok().map(f64::from)
+        let (kind, bytes) = self.get(key)?;
+        let mut reader = GGufReader::new(bytes);
+        match kind {
+            GGufMetaDataValueType::F32 => reader.read::<f32>().ok().map(f64::from),
+            GGufMetaDataValueType::F64 => reader.read::<f64>().ok(),
+            _ => None,
+        }
+    }
+
+    pub fn metadata_bool(&self, key: &str) -> Option<bool> {
+        self.get_bool(key).ok()
     }
 
     pub fn metadata_str_array_len(&self, key: &str) -> Option<usize> {
-        self.file.get_str_arr(key).ok().map(|values| values.len())
+        self.get_str_arr(key).ok().map(|values| values.len())
+    }
+
+    pub fn metadata_usize_array(&self, key: &str) -> Option<Vec<usize>> {
+        let (kind, bytes) = self.get(key)?;
+        if kind != GGufMetaDataValueType::Array {
+            return None;
+        }
+        let mut reader = GGufReader::new(bytes);
+        let (element_kind, len) = reader.read_arr_header().ok()?;
+        let mut values = Vec::with_capacity(len);
+        for _ in 0..len {
+            let value = match element_kind {
+                GGufMetaDataValueType::U8 => usize::from(reader.read::<u8>().ok()?),
+                GGufMetaDataValueType::U16 => usize::from(reader.read::<u16>().ok()?),
+                GGufMetaDataValueType::U32 => usize::try_from(reader.read::<u32>().ok()?).ok()?,
+                GGufMetaDataValueType::U64 => usize::try_from(reader.read::<u64>().ok()?).ok()?,
+                GGufMetaDataValueType::I8 => usize::try_from(reader.read::<i8>().ok()?).ok()?,
+                GGufMetaDataValueType::I16 => usize::try_from(reader.read::<i16>().ok()?).ok()?,
+                GGufMetaDataValueType::I32 => usize::try_from(reader.read::<i32>().ok()?).ok()?,
+                GGufMetaDataValueType::I64 => usize::try_from(reader.read::<i64>().ok()?).ok()?,
+                GGufMetaDataValueType::Bool => usize::from(reader.read_bool().ok()?),
+                _ => return None,
+            };
+            values.push(value);
+        }
+        Some(values)
+    }
+}
+
+impl GGufMetaMap for GgufFile {
+    fn get(&self, key: &str) -> Option<(GGufMetaDataValueType, &[u8])> {
+        let info = self.metadata.get(key)?;
+        let end = info.offset.checked_add(info.byte_len)?;
+        self.data
+            .get(info.offset..end)
+            .map(|bytes| (info.kind, bytes))
     }
 }
 
@@ -159,6 +245,57 @@ mod tests {
         assert_eq!(info.shape, vec![3, 2]);
         assert_eq!(info.kind, GgmlType::F32);
         assert_eq!(file.tensor_data("weight").unwrap().len(), 24);
+    }
+
+    #[test]
+    fn parses_rank_three_tensor_and_integer_array() {
+        let mut bytes = Vec::new();
+        push_u32(&mut bytes, GGUF_MAGIC);
+        push_u32(&mut bytes, 3);
+        push_u64(&mut bytes, 1);
+        push_u64(&mut bytes, 2);
+
+        push_string(&mut bytes, "general.alignment");
+        push_u32(&mut bytes, GGufMetaDataValueType::U32 as u32);
+        push_u32(&mut bytes, 32);
+
+        push_string(&mut bytes, "qwen35moe.attention.recurrent_layers");
+        push_u32(&mut bytes, GGufMetaDataValueType::Array as u32);
+        push_u32(&mut bytes, GGufMetaDataValueType::U32 as u32);
+        push_u64(&mut bytes, 3);
+        for value in [1, 1, 0] {
+            push_u32(&mut bytes, value);
+        }
+
+        push_string(&mut bytes, "blk.0.ffn_gate_exps.weight");
+        push_u32(&mut bytes, 3);
+        push_u64(&mut bytes, 2);
+        push_u64(&mut bytes, 3);
+        push_u64(&mut bytes, 4);
+        push_u32(&mut bytes, GgmlType::F32 as u32);
+        push_u64(&mut bytes, 0);
+
+        while bytes.len() % 32 != 0 {
+            bytes.push(0);
+        }
+        bytes.resize(bytes.len() + 2 * 3 * 4 * size_of::<f32>(), 0);
+
+        let path =
+            std::env::temp_dir().join(format!("nano-vllm-rs-rank3-{}.gguf", std::process::id()));
+        std::fs::write(&path, bytes).unwrap();
+        let file = GgufFile::open(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+
+        assert_eq!(
+            file.metadata_usize_array("qwen35moe.attention.recurrent_layers"),
+            Some(vec![1, 1, 0])
+        );
+        assert_eq!(
+            file.tensor_info("blk.0.ffn_gate_exps.weight")
+                .unwrap()
+                .shape,
+            vec![4, 3, 2]
+        );
     }
 
     fn push_u32(bytes: &mut Vec<u8>, value: u32) {

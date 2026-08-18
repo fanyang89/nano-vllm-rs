@@ -3287,6 +3287,7 @@ dependencies = [
  "ggus",
  "half",
  "indicatif",
+ "memmap2",
  "rand 0.10.2",
  "safetensors 0.8.0",
  "serde",
