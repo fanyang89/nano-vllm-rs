@@ -1,9 +1,12 @@
-use anyhow::{Result, ensure};
+use std::collections::HashMap;
+
+use anyhow::{ensure, Context, Result};
 use burn::tensor::{DType, Element, Int, Tensor, TensorData};
 
 use super::decoder::{DecoderLayer, LayerCache};
 use super::gated_delta::cube::GatedDeltaBackend;
-use super::{GgufLinear, Qwen35MoeConfig, f32_data};
+use super::gated_delta::layer::GatedDeltaCache;
+use super::{f32_data, GgufLinear, Qwen35MoeConfig};
 use crate::gguf::{GgmlType, GgufFile};
 use crate::quant::cube::QuantizedMatmulBackend;
 use crate::utils::context::AttentionContext;
@@ -14,6 +17,31 @@ pub struct Qwen35MoeForCausalLM<B: QuantizedMatmulBackend<IntElem = i32> + Gated
     output_norm: Tensor<B, 1>,
     output: GgufLinear<B>,
     config: Qwen35MoeConfig,
+}
+
+pub struct Qwen35MoeCache<B: burn::tensor::backend::Backend<IntElem = i32>> {
+    layers: Vec<LayerCache<B>>,
+    gdn_states: Vec<Option<HashMap<usize, GatedDeltaCache<B>>>>,
+}
+
+impl<B: burn::tensor::backend::Backend<IntElem = i32>> Qwen35MoeCache<B> {
+    pub fn clear_sequences(&mut self, seq_ids: &[usize]) {
+        for (layer, states) in self.layers.iter_mut().zip(&mut self.gdn_states) {
+            match (layer, states) {
+                (LayerCache::GatedDeltaNet(_), Some(states)) => {
+                    for seq_id in seq_ids {
+                        states.remove(seq_id);
+                    }
+                }
+                (LayerCache::FullAttention(cache), None) => {
+                    for seq_id in seq_ids {
+                        cache.clear_sequence(*seq_id);
+                    }
+                }
+                _ => unreachable!("hybrid cache layout mismatch"),
+            }
+        }
+    }
 }
 
 impl<B: QuantizedMatmulBackend<IntElem = i32> + GatedDeltaBackend> Qwen35MoeForCausalLM<B> {
@@ -45,55 +73,68 @@ impl<B: QuantizedMatmulBackend<IntElem = i32> + GatedDeltaBackend> Qwen35MoeForC
         })
     }
 
-    pub fn create_caches(
+    pub fn create_cache(
         &self,
-        batch_size: usize,
         num_blocks: usize,
         block_size: usize,
         device: &B::Device,
-    ) -> Vec<LayerCache<B>> {
-        self.config
-            .layer_kinds
-            .iter()
-            .copied()
-            .map(|kind| {
-                LayerCache::new(
-                    kind,
-                    batch_size,
-                    num_blocks,
-                    block_size,
-                    &self.config,
-                    device,
-                )
-            })
-            .collect()
+    ) -> Qwen35MoeCache<B> {
+        let mut layers = Vec::with_capacity(self.layers.len());
+        let mut gdn_states = Vec::with_capacity(self.layers.len());
+        for &kind in &self.config.layer_kinds {
+            layers.push(LayerCache::new(
+                kind,
+                1,
+                num_blocks,
+                block_size,
+                &self.config,
+                device,
+            ));
+            gdn_states.push((kind == super::LayerKind::GatedDeltaNet).then(HashMap::new));
+        }
+        Qwen35MoeCache { layers, gdn_states }
     }
 
     pub fn forward(
         &self,
         input_ids: Tensor<B, 1, Int>,
         positions: &Tensor<B, 1, Int>,
-        caches: Vec<LayerCache<B>>,
+        cache: &mut Qwen35MoeCache<B>,
         context: &AttentionContext<B>,
-    ) -> Result<(Tensor<B, 2>, Vec<LayerCache<B>>)> {
+    ) -> Result<Tensor<B, 2>> {
         ensure!(
-            caches.len() == self.layers.len(),
+            cache.layers.len() == self.layers.len(),
             "hybrid cache layer count mismatch"
         );
+        ensure!(
+            !context.seq_ids.is_empty(),
+            "hybrid model requires at least one sequence"
+        );
         let mut hidden = self.embedding.embedding(input_ids);
-        let mut next_caches = Vec::with_capacity(caches.len());
-        for (layer, cache) in self.layers.iter().zip(caches) {
-            let result = if context.is_prefill {
-                layer.forward_prefill(hidden, positions, cache, context)?
+        for (layer_index, layer) in self.layers.iter().enumerate() {
+            if let Some(states) = &mut cache.gdn_states[layer_index] {
+                prepare_gdn_batch(
+                    &mut cache.layers[layer_index],
+                    states,
+                    &context.seq_ids,
+                    context.is_prefill,
+                    &self.config,
+                    &hidden.device(),
+                )?;
+            }
+            hidden = if context.is_prefill {
+                layer.forward_prefill(hidden, positions, &mut cache.layers[layer_index], context)?
             } else {
-                layer.forward_decode(hidden, positions, cache, context)?
+                layer.forward_decode(hidden, positions, &mut cache.layers[layer_index], context)?
             };
-            hidden = result.0;
-            next_caches.push(result.1);
+            if let Some(states) = &mut cache.gdn_states[layer_index] {
+                store_gdn_batch(&cache.layers[layer_index], states, &context.seq_ids)?;
+            }
         }
-        Ok((
-            rms_norm(hidden, self.output_norm.clone(), self.config.rms_norm_eps),
-            next_caches,
+        Ok(rms_norm(
+            hidden,
+            self.output_norm.clone(),
+            self.config.rms_norm_eps,
         ))
     }
 
@@ -129,6 +170,75 @@ impl<B: QuantizedMatmulBackend<IntElem = i32> + GatedDeltaBackend> Qwen35MoeForC
     pub fn config(&self) -> &Qwen35MoeConfig {
         &self.config
     }
+}
+
+fn prepare_gdn_batch<B: burn::tensor::backend::Backend<IntElem = i32>>(
+    layer_cache: &mut LayerCache<B>,
+    states: &mut HashMap<usize, GatedDeltaCache<B>>,
+    seq_ids: &[usize],
+    is_prefill: bool,
+    config: &Qwen35MoeConfig,
+    device: &B::Device,
+) -> Result<()> {
+    let batch = if is_prefill {
+        for seq_id in seq_ids {
+            states.remove(seq_id);
+        }
+        GatedDeltaCache::new(seq_ids.len(), config, device)
+    } else {
+        take_gdn_batch(states, seq_ids)?
+    };
+    *layer_cache = LayerCache::GatedDeltaNet(batch);
+    Ok(())
+}
+
+fn take_gdn_batch<B: burn::tensor::backend::Backend>(
+    states: &mut HashMap<usize, GatedDeltaCache<B>>,
+    seq_ids: &[usize],
+) -> Result<GatedDeltaCache<B>> {
+    for seq_id in seq_ids {
+        ensure!(
+            states.contains_key(seq_id),
+            "missing Gated DeltaNet state for sequence {seq_id}"
+        );
+    }
+    let mut conv = Vec::with_capacity(seq_ids.len());
+    let mut recurrent = Vec::with_capacity(seq_ids.len());
+    for seq_id in seq_ids {
+        let state = states.remove(seq_id).with_context(|| {
+            format!("duplicate Gated DeltaNet state request for sequence {seq_id}")
+        })?;
+        conv.push(state.conv);
+        recurrent.push(state.recurrent);
+    }
+    Ok(GatedDeltaCache {
+        conv: Tensor::cat(conv, 0),
+        recurrent: Tensor::cat(recurrent, 0),
+    })
+}
+
+fn store_gdn_batch<B: burn::tensor::backend::Backend<IntElem = i32>>(
+    layer_cache: &LayerCache<B>,
+    states: &mut HashMap<usize, GatedDeltaCache<B>>,
+    seq_ids: &[usize],
+) -> Result<()> {
+    let LayerCache::GatedDeltaNet(batch) = layer_cache else {
+        anyhow::bail!("hybrid cache layer type mismatch");
+    };
+    ensure!(
+        batch.conv.dims()[0] == seq_ids.len(),
+        "Gated DeltaNet batch size mismatch"
+    );
+    for (index, seq_id) in seq_ids.iter().copied().enumerate() {
+        states.insert(
+            seq_id,
+            GatedDeltaCache {
+                conv: batch.conv.clone().slice([index..index + 1]),
+                recurrent: batch.recurrent.clone().slice([index..index + 1]),
+            },
+        );
+    }
+    Ok(())
 }
 
 fn rms_norm<B: burn::tensor::backend::Backend>(
@@ -189,6 +299,54 @@ fn load_norm<B: burn::tensor::backend::Backend>(
 mod tests {
     use super::*;
     use crate::backend::CpuBackend;
+
+    #[test]
+    fn gathers_and_splits_gdn_state_by_sequence_id() {
+        let device = Default::default();
+        let mut states = HashMap::from([
+            (
+                10,
+                GatedDeltaCache {
+                    conv: Tensor::<CpuBackend, 3>::ones([1, 2, 2], &device),
+                    recurrent: Tensor::<CpuBackend, 4>::ones([1, 1, 2, 2], &device),
+                },
+            ),
+            (
+                20,
+                GatedDeltaCache {
+                    conv: Tensor::<CpuBackend, 3>::ones([1, 2, 2], &device).mul_scalar(2.0),
+                    recurrent: Tensor::<CpuBackend, 4>::ones([1, 1, 2, 2], &device).mul_scalar(2.0),
+                },
+            ),
+        ]);
+
+        let batch = take_gdn_batch(&mut states, &[20, 10]).unwrap();
+        let layer = LayerCache::GatedDeltaNet(batch);
+        let mut stored = HashMap::new();
+        store_gdn_batch(&layer, &mut stored, &[20, 10]).unwrap();
+
+        assert!(states.is_empty());
+        assert_eq!(
+            stored
+                .remove(&20)
+                .unwrap()
+                .conv
+                .into_data()
+                .to_vec::<f32>()
+                .unwrap(),
+            vec![2.0; 4]
+        );
+        assert_eq!(
+            stored
+                .remove(&10)
+                .unwrap()
+                .conv
+                .into_data()
+                .to_vec::<f32>()
+                .unwrap(),
+            vec![1.0; 4]
+        );
+    }
 
     #[test]
     #[ignore = "requires NANO_VLLM_TEST_GGUF to point to a sparse qwen35moe GGUF"]

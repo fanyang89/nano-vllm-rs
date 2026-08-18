@@ -92,9 +92,9 @@ impl<B: QuantizedMatmulBackend<IntElem = i32> + GatedDeltaBackend> DecoderLayer<
         &self,
         hidden: Tensor<B, 2>,
         positions: &Tensor<B, 1, Int>,
-        cache: LayerCache<B>,
+        cache: &mut LayerCache<B>,
         context: &AttentionContext<B>,
-    ) -> Result<(Tensor<B, 2>, LayerCache<B>)> {
+    ) -> Result<Tensor<B, 2>> {
         ensure!(
             !context.is_prefill,
             "decoder layer only supports single-token decode"
@@ -110,28 +110,28 @@ impl<B: QuantizedMatmulBackend<IntElem = i32> + GatedDeltaBackend> DecoderLayer<
         );
 
         let normed = rms_norm(hidden.clone(), self.input_norm.clone(), self.rms_norm_eps);
-        let (mixed, cache) = match (&self.token_mixer, cache) {
+        let mixed = match (&self.token_mixer, cache) {
             (TokenMixer::GatedDeltaNet(layer), LayerCache::GatedDeltaNet(cache)) => {
-                let (output, cache) = layer.forward_decode(normed, cache)?;
-                (output, LayerCache::GatedDeltaNet(cache))
+                let (output, next_cache) = layer.forward_decode(normed, cache.clone())?;
+                *cache = next_cache;
+                output
             }
-            (TokenMixer::FullAttention(layer), LayerCache::FullAttention(mut cache)) => {
-                let output = layer.forward(normed, positions, &mut cache, context)?;
-                (output, LayerCache::FullAttention(cache))
+            (TokenMixer::FullAttention(layer), LayerCache::FullAttention(cache)) => {
+                layer.forward(normed, positions, cache, context)?
             }
             _ => anyhow::bail!("decoder layer cache type mismatch"),
         };
         let residual = hidden + mixed;
-        Ok((self.forward_moe(residual)?, cache))
+        self.forward_moe(residual)
     }
 
     pub fn forward_prefill(
         &self,
         hidden: Tensor<B, 2>,
         positions: &Tensor<B, 1, Int>,
-        cache: LayerCache<B>,
+        cache: &mut LayerCache<B>,
         context: &AttentionContext<B>,
-    ) -> Result<(Tensor<B, 2>, LayerCache<B>)> {
+    ) -> Result<Tensor<B, 2>> {
         ensure!(context.is_prefill, "prefill context is required");
         let [tokens, hidden_size] = hidden.dims();
         ensure!(
@@ -144,24 +144,24 @@ impl<B: QuantizedMatmulBackend<IntElem = i32> + GatedDeltaBackend> DecoderLayer<
         );
 
         let normed = rms_norm(hidden.clone(), self.input_norm.clone(), self.rms_norm_eps);
-        let (mixed, cache) = match (&self.token_mixer, cache) {
+        let mixed = match (&self.token_mixer, cache) {
             (TokenMixer::GatedDeltaNet(layer), LayerCache::GatedDeltaNet(cache)) => {
                 ensure!(
                     context.kv_slot_indices.is_none(),
                     "prefix-cache prefill is not supported for Gated DeltaNet layers"
                 );
-                let (output, cache) =
-                    layer.forward_prefill(normed, &context.cu_seqlens_q_host, cache)?;
-                (output, LayerCache::GatedDeltaNet(cache))
+                let (output, next_cache) =
+                    layer.forward_prefill(normed, &context.cu_seqlens_q_host, cache.clone())?;
+                *cache = next_cache;
+                output
             }
-            (TokenMixer::FullAttention(layer), LayerCache::FullAttention(mut cache)) => {
-                let output = layer.forward(normed, positions, &mut cache, context)?;
-                (output, LayerCache::FullAttention(cache))
+            (TokenMixer::FullAttention(layer), LayerCache::FullAttention(cache)) => {
+                layer.forward(normed, positions, cache, context)?
             }
             _ => anyhow::bail!("decoder layer cache type mismatch"),
         };
         let residual = hidden + mixed;
-        Ok((self.forward_moe(residual)?, cache))
+        self.forward_moe(residual)
     }
 
     fn forward_moe(&self, residual: Tensor<B, 2>) -> Result<Tensor<B, 2>> {
@@ -298,9 +298,14 @@ mod tests {
         let layer = DecoderLayer::<B>::load(&gguf, 0, &config, &device).unwrap();
         let hidden = Tensor::<B, 2>::zeros([1, config.hidden_size], &device);
         let positions = Tensor::<B, 1, Int>::zeros([1], &device);
-        let cache = LayerCache::new(config.layer_kind(0), 1, 1, 16, &config, &device);
-        let (output, _) = layer
-            .forward_decode(hidden, &positions, cache, &decode_context::<B>(&device))
+        let mut cache = LayerCache::new(config.layer_kind(0), 1, 1, 16, &config, &device);
+        let output = layer
+            .forward_decode(
+                hidden,
+                &positions,
+                &mut cache,
+                &decode_context::<B>(&device),
+            )
             .unwrap();
 
         assert_eq!(output.dims(), [1, config.hidden_size]);
@@ -308,9 +313,14 @@ mod tests {
 
         let hidden = Tensor::<B, 2>::zeros([2, config.hidden_size], &device);
         let positions = Tensor::<B, 1, Int>::from_data(TensorData::new(vec![0, 1], [2]), &device);
-        let cache = LayerCache::new(config.layer_kind(0), 1, 1, 16, &config, &device);
-        let (output, _) = layer
-            .forward_prefill(hidden, &positions, cache, &prefill_context::<B>(&device))
+        let mut cache = LayerCache::new(config.layer_kind(0), 1, 1, 16, &config, &device);
+        let output = layer
+            .forward_prefill(
+                hidden,
+                &positions,
+                &mut cache,
+                &prefill_context::<B>(&device),
+            )
             .unwrap();
         assert_eq!(output.dims(), [2, config.hidden_size]);
         let _ = output.into_data();
