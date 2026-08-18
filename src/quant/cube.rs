@@ -18,6 +18,8 @@ use crate::gguf::GgmlType;
 
 const Q8_0_BATCH_ROWS_PER_CUBE: usize = 4;
 const Q8_0_BATCH_TOKENS_PER_CUBE: usize = 4;
+const Q8_0_SHARED_COLS: usize = 128;
+const Q8_0_SHARED_TOKENS_PER_CUBE: usize = 8;
 
 pub trait QuantizedMatmulBackend: burn::tensor::backend::Backend {
     type PackedWeight: Clone;
@@ -265,7 +267,7 @@ impl<R: CubeRuntime, F: FloatElement, I: IntElement, BT: BoolElement> QuantizedM
                             rows,
                             cols,
                         )
-                    } else {
+                    } else if tokens <= Q8_0_BATCH_TOKENS_PER_CUBE {
                         let cube_dim = CubeDim::new_2d(
                             Q8_0_BLOCK_VALUES as u32,
                             Q8_0_BATCH_ROWS_PER_CUBE as u32,
@@ -276,6 +278,27 @@ impl<R: CubeRuntime, F: FloatElement, I: IntElement, BT: BoolElement> QuantizedM
                             1,
                         );
                         q8_0_matmul_tiled_kernel::launch::<F, R>(
+                            &input.client,
+                            cube_count,
+                            cube_dim,
+                            weight.clone().into_tensor_arg(),
+                            input.clone().into_tensor_arg(),
+                            output.clone().into_tensor_arg(),
+                            rows,
+                            cols,
+                            tokens,
+                        )
+                    } else {
+                        let cube_dim = CubeDim::new_2d(
+                            Q8_0_BLOCK_VALUES as u32,
+                            Q8_0_SHARED_TOKENS_PER_CUBE as u32,
+                        );
+                        let cube_count = CubeCount::Static(
+                            rows.div_ceil(Q8_0_BATCH_ROWS_PER_CUBE) as u32,
+                            tokens.div_ceil(Q8_0_SHARED_TOKENS_PER_CUBE) as u32,
+                            1,
+                        );
+                        q8_0_matmul_shared_kernel::launch::<F, R>(
                             &input.client,
                             cube_count,
                             cube_dim,
@@ -688,6 +711,76 @@ fn q8_0_matmul_tiled_kernel<F: Float>(
         }
         if token + 3 < tokens {
             output[(token + 3) * rows + row] = F::cast_from(sum3);
+        }
+    }
+}
+
+#[cube(launch)]
+fn q8_0_matmul_shared_kernel<F: Float>(
+    weight: &Tensor<u8>,
+    input: &Tensor<F>,
+    output: &mut Tensor<F>,
+    #[comptime] rows: usize,
+    #[comptime] cols: usize,
+    #[comptime] tokens: usize,
+) {
+    let row = CUBE_POS_X as usize * Q8_0_BATCH_ROWS_PER_CUBE;
+    let token = CUBE_POS_Y as usize * Q8_0_SHARED_TOKENS_PER_CUBE + UNIT_POS_Y as usize;
+    let lane = UNIT_POS_X as usize;
+    let unit = UNIT_POS_Y as usize * Q8_0_BLOCK_VALUES + lane;
+    let mut shared = SharedMemory::<f32>::new(Q8_0_BATCH_ROWS_PER_CUBE * Q8_0_SHARED_COLS);
+    let mut sum0 = 0.0f32;
+    let mut sum1 = 0.0f32;
+    let mut sum2 = 0.0f32;
+    let mut sum3 = 0.0f32;
+
+    for col_tile in 0..cols.div_ceil(Q8_0_SHARED_COLS) {
+        for load in 0..2 {
+            let shared_index = unit + load * Q8_0_BLOCK_VALUES * Q8_0_SHARED_TOKENS_PER_CUBE;
+            let row_offset = shared_index / Q8_0_SHARED_COLS;
+            let col_offset = shared_index % Q8_0_SHARED_COLS;
+            let weight_row = row + row_offset;
+            let col = col_tile * Q8_0_SHARED_COLS + col_offset;
+            shared[shared_index] = 0.0f32;
+            if weight_row < rows && col < cols {
+                let weight_offset = weight_row * cols / Q8_0_BLOCK_VALUES * Q8_0_BLOCK_BYTES;
+                shared[shared_index] = q8_0_value(weight, weight_offset, col);
+            }
+        }
+        sync_cube();
+
+        if token < tokens {
+            for col_group in 0..Q8_0_SHARED_COLS / Q8_0_BLOCK_VALUES {
+                let col_offset = col_group * Q8_0_BLOCK_VALUES + lane;
+                let col = col_tile * Q8_0_SHARED_COLS + col_offset;
+                if col < cols {
+                    let input_value = f32::cast_from(input[token * cols + col]);
+                    sum0 += shared[col_offset] * input_value;
+                    sum1 += shared[Q8_0_SHARED_COLS + col_offset] * input_value;
+                    sum2 += shared[2 * Q8_0_SHARED_COLS + col_offset] * input_value;
+                    sum3 += shared[3 * Q8_0_SHARED_COLS + col_offset] * input_value;
+                }
+            }
+        }
+        sync_cube();
+    }
+
+    sum0 = plane_sum(sum0);
+    sum1 = plane_sum(sum1);
+    sum2 = plane_sum(sum2);
+    sum3 = plane_sum(sum3);
+    if UNIT_POS_X == 0 && token < tokens {
+        if row < rows {
+            output[token * rows + row] = F::cast_from(sum0);
+        }
+        if row + 1 < rows {
+            output[token * rows + row + 1] = F::cast_from(sum1);
+        }
+        if row + 2 < rows {
+            output[token * rows + row + 2] = F::cast_from(sum2);
+        }
+        if row + 3 < rows {
+            output[token * rows + row + 3] = F::cast_from(sum3);
         }
     }
 }
@@ -1212,7 +1305,7 @@ mod cuda_tests {
 
     #[test]
     fn cube_cuda_q8_0_matmul_matches_reference() {
-        let tokens = 5;
+        let tokens = 9;
         let rows = 2;
         let cols = 64;
         let mut data = vec![0; rows * cols / Q8_0_BLOCK_VALUES * Q8_0_BLOCK_BYTES];
