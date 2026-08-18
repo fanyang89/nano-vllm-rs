@@ -235,16 +235,33 @@ impl<R: CubeRuntime, F: FloatElement, I: IntElement, BT: BoolElement> QuantizedM
                 rows,
                 cols,
             ),
-            GgmlType::Q8_0 => q8_0_matvec_kernel::launch::<F, R>(
-                &input.client,
-                cube_count,
-                cube_dim,
-                weight.clone().into_tensor_arg(),
-                input.clone().into_tensor_arg(),
-                output.clone().into_tensor_arg(),
-                rows,
-                cols,
-            ),
+            GgmlType::Q8_0 => {
+                if R::name(&input.client) == "cpu" {
+                    q8_0_matvec_kernel::launch::<F, R>(
+                        &input.client,
+                        cube_count,
+                        cube_dim,
+                        weight.clone().into_tensor_arg(),
+                        input.clone().into_tensor_arg(),
+                        output.clone().into_tensor_arg(),
+                        rows,
+                        cols,
+                    )
+                } else {
+                    let cube_dim = CubeDim::new_1d(Q8_0_BLOCK_VALUES as u32);
+                    let cube_count = CubeCount::Static(output_elements as u32, 1, 1);
+                    q8_0_matvec_plane_kernel::launch::<F, R>(
+                        &input.client,
+                        cube_count,
+                        cube_dim,
+                        weight.clone().into_tensor_arg(),
+                        input.clone().into_tensor_arg(),
+                        output.clone().into_tensor_arg(),
+                        rows,
+                        cols,
+                    )
+                }
+            }
             GgmlType::Q6K => q6_k_matvec_kernel::launch::<F, R>(
                 &input.client,
                 cube_count,
@@ -566,6 +583,34 @@ fn q8_0_matvec_kernel<F: Float>(
     let input_offset = output_index / rows * cols;
     let row_offset = row * cols / Q8_0_BLOCK_VALUES * Q8_0_BLOCK_BYTES;
     output[output_index] = F::cast_from(q8_0_dot(weight, input, row_offset, input_offset, cols));
+}
+
+#[cube(launch)]
+fn q8_0_matvec_plane_kernel<F: Float>(
+    weight: &Tensor<u8>,
+    input: &Tensor<F>,
+    output: &mut Tensor<F>,
+    #[comptime] rows: usize,
+    #[comptime] cols: usize,
+) {
+    let output_index = CUBE_POS_X as usize;
+    if output_index >= output.len() {
+        terminate!();
+    }
+
+    let row = output_index % rows;
+    let input_offset = output_index / rows * cols;
+    let row_offset = row * cols / Q8_0_BLOCK_VALUES * Q8_0_BLOCK_BYTES;
+    let mut sum = 0.0f32;
+    let mut col = UNIT_POS_X as usize;
+    while col < cols {
+        sum += q8_0_value(weight, row_offset, col) * f32::cast_from(input[input_offset + col]);
+        col += Q8_0_BLOCK_VALUES;
+    }
+    let sum = plane_sum(sum);
+    if UNIT_POS_X == 0 {
+        output[output_index] = F::cast_from(sum);
+    }
 }
 
 #[cube]
@@ -1085,6 +1130,43 @@ mod cuda_tests {
 
     use super::*;
     use crate::backend::CudaBackend;
+
+    #[test]
+    fn cube_cuda_q8_0_matmul_matches_reference() {
+        let rows = 2;
+        let cols = 64;
+        let mut data = vec![0; rows * cols / Q8_0_BLOCK_VALUES * Q8_0_BLOCK_BYTES];
+        for (block_index, block) in data.chunks_exact_mut(Q8_0_BLOCK_BYTES).enumerate() {
+            let scale = half::f16::from_f32(0.125 * (block_index + 1) as f32);
+            block[..2].copy_from_slice(&scale.to_bits().to_le_bytes());
+            for (index, quant) in block[2..].iter_mut().enumerate() {
+                *quant = (index as i8 - 16) as u8;
+            }
+        }
+        let input: Vec<f32> = (0..2 * cols)
+            .map(|index| index as i32 % 13 - 6)
+            .map(|value| value as f32 * 0.25)
+            .collect();
+        let expected = input
+            .chunks_exact(cols)
+            .flat_map(|row| super::super::matvec(GgmlType::Q8_0, &data, rows, cols, row).unwrap())
+            .collect::<Vec<_>>();
+        let device = Default::default();
+        let weight =
+            PackedQuantizedWeight::<CudaBackend>::new(data, GgmlType::Q8_0, rows, cols, &device)
+                .unwrap();
+        let actual = weight
+            .matmul(BurnTensor::from_data(
+                TensorData::new(input, [2, cols]),
+                &device,
+            ))
+            .into_data();
+
+        actual.assert_approx_eq::<f32>(
+            &TensorData::new(expected, [2, rows]),
+            Tolerance::absolute(1.0),
+        );
+    }
 
     #[test]
     fn cube_cuda_q4_k_matvec_matches_reference() {
