@@ -210,6 +210,8 @@ fn main() -> Result<()> {
 struct IterMetrics {
     prefill_tps: f64,
     decode_tps: f64,
+    ttft_ms: f64,
+    tpot_ms: f64,
 }
 
 #[derive(Debug, Clone)]
@@ -441,6 +443,8 @@ fn run_benchmark(args: BenchArgs) -> Result<()> {
     let mut throughputs = Vec::with_capacity(args.iters);
     let mut prefill_tps_values = Vec::with_capacity(args.iters);
     let mut decode_tps_values = Vec::with_capacity(args.iters);
+    let mut ttft_values = Vec::with_capacity(args.iters);
+    let mut tpot_values = Vec::with_capacity(args.iters);
     let total_tokens: usize = sampling_params.iter().map(|sp| sp.max_tokens).sum();
     for iter in 0..args.iters {
         let progress_label = format!(
@@ -465,8 +469,10 @@ fn run_benchmark(args: BenchArgs) -> Result<()> {
         throughputs.push(throughput);
         prefill_tps_values.push(metrics.prefill_tps);
         decode_tps_values.push(metrics.decode_tps);
+        ttft_values.push(metrics.ttft_ms);
+        tpot_values.push(metrics.tpot_ms);
         println!(
-            "Iter {}/{}: Total: {}tok, Time: {:.2}s, Throughput: {:.2}tok/s, Prefill: {:.2}tok/s, Decode: {:.2}tok/s",
+            "Iter {}/{}: Total: {}tok, Time: {:.2}s, Throughput: {:.2}tok/s, Prefill: {:.2}tok/s, Decode: {:.2}tok/s, TTFT: {:.2}ms, TPOT: {:.2}ms",
             iter + 1,
             args.iters,
             total_tokens,
@@ -474,18 +480,24 @@ fn run_benchmark(args: BenchArgs) -> Result<()> {
             throughput,
             metrics.prefill_tps,
             metrics.decode_tps,
+            metrics.ttft_ms,
+            metrics.tpot_ms,
         );
     }
 
     let mean = throughputs.iter().sum::<f64>() / throughputs.len() as f64;
     let mean_prefill_tps = prefill_tps_values.iter().sum::<f64>() / prefill_tps_values.len() as f64;
     let mean_decode_tps = decode_tps_values.iter().sum::<f64>() / decode_tps_values.len() as f64;
+    let mean_ttft = ttft_values.iter().sum::<f64>() / ttft_values.len() as f64;
+    let mean_tpot = tpot_values.iter().sum::<f64>() / tpot_values.len() as f64;
     println!(
-        "Mean throughput over {} iter(s): {:.2}tok/s | Prefill: {:.2}tok/s | Decode: {:.2}tok/s",
+        "Mean throughput over {} iter(s): {:.2}tok/s | Prefill: {:.2}tok/s | Decode: {:.2}tok/s | TTFT: {:.2}ms | TPOT: {:.2}ms",
         throughputs.len(),
         mean,
         mean_prefill_tps,
         mean_decode_tps,
+        mean_ttft,
+        mean_tpot,
     );
     Ok(())
 }
@@ -519,6 +531,12 @@ fn to_metrics(stats: &GenerationStats, _output_tokens: usize, _wall_time_s: f64)
     IterMetrics {
         prefill_tps,
         decode_tps,
+        ttft_ms: stats.prefill_time_s * 1_000.0,
+        tpot_ms: if stats.decode_tokens > 0 {
+            stats.decode_time_s * 1_000.0 / stats.decode_tokens as f64
+        } else {
+            0.0
+        },
     }
 }
 

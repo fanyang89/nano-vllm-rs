@@ -171,7 +171,7 @@ pub fn expert_cache_capacity(config: &Qwen35MoeConfig) -> Result<usize> {
         Ok(value) => value.parse::<usize>().with_context(|| {
             format!("invalid NANO_VLLM_EXPERT_CACHE_SLOTS={value:?}; expected a positive integer")
         })?,
-        Err(std::env::VarError::NotPresent) => 2 * config.num_experts_per_token,
+        Err(std::env::VarError::NotPresent) => config.num_experts_per_token,
         Err(err) => anyhow::bail!("invalid NANO_VLLM_EXPERT_CACHE_SLOTS: {err}"),
     };
     ensure!(requested > 0, "expert cache must contain at least one slot");

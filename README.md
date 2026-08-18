@@ -65,8 +65,8 @@ Qwen3.6 MoE keeps routed expert weights in the GGUF-backed system RAM mapping.
 Each layer maintains a compact CUDA LRU cache: current top-k experts are uploaded
 asynchronously, while spare slots retain recently used experts as prefetch
 predictions. Router and shared-expert weights remain on CUDA, so hidden states no
-longer make a CPU round trip at every layer. The default cache capacity is twice
-the model top-k and can be changed with `NANO_VLLM_EXPERT_CACHE_SLOTS`.
+longer make a CPU round trip at every layer. The default cache capacity equals
+the model top-k; increase `NANO_VLLM_EXPERT_CACHE_SLOTS` to retain predictions.
 
 CUDA memory autotuning accounts for resident weights, expert caches, paged KV
 cache, and per-sequence Gated DeltaNet state. Prefix caching is disabled for this
