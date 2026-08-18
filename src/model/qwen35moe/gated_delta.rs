@@ -1,5 +1,8 @@
 use anyhow::{Result, ensure};
 
+#[cfg(any(feature = "cpu", feature = "cuda"))]
+pub mod cube;
+
 #[derive(Debug, Clone)]
 pub struct CausalConvState {
     channels: usize,
