@@ -7,6 +7,8 @@ pub mod cube;
 
 pub const Q4_K_BLOCK_VALUES: usize = 256;
 pub const Q4_K_BLOCK_BYTES: usize = 2 + 2 + 12 + 128;
+pub const Q5_K_BLOCK_VALUES: usize = 256;
+pub const Q5_K_BLOCK_BYTES: usize = 2 + 2 + 12 + 32 + 128;
 pub const Q8_0_BLOCK_VALUES: usize = 32;
 pub const Q8_0_BLOCK_BYTES: usize = 2 + 32;
 pub const Q6_K_BLOCK_VALUES: usize = 256;
@@ -15,10 +17,52 @@ pub const Q6_K_BLOCK_BYTES: usize = 128 + 64 + 16 + 2;
 pub fn dequantize(kind: GgmlType, data: &[u8], element_count: usize) -> Result<Vec<f32>> {
     match kind {
         GgmlType::Q4K => dequantize_q4_k(data, element_count),
+        GgmlType::Q5K => dequantize_q5_k(data, element_count),
         GgmlType::Q8_0 => dequantize_q8_0(data, element_count),
         GgmlType::Q6K => dequantize_q6_k(data, element_count),
         _ => bail!("unsupported packed quantization type: {kind:?}"),
     }
+}
+
+pub fn dequantize_q5_k(data: &[u8], element_count: usize) -> Result<Vec<f32>> {
+    validate_blocks(
+        data,
+        element_count,
+        Q5_K_BLOCK_VALUES,
+        Q5_K_BLOCK_BYTES,
+        "Q5_K",
+    )?;
+    let mut output = Vec::with_capacity(element_count);
+    for block in data.chunks_exact(Q5_K_BLOCK_BYTES) {
+        let delta = read_f16(&block[0..2]);
+        let delta_min = read_f16(&block[2..4]);
+        let scales = &block[4..16];
+        let high_bits = &block[16..48];
+        let quants = &block[48..];
+        for group in 0..4 {
+            for half in 0..2 {
+                let scale_index = group * 2 + half;
+                let (scale, min) = scale_min(scale_index, scales);
+                let high_mask = 1u8 << scale_index;
+                for index in 0..32 {
+                    let packed = quants[group * 32 + index];
+                    let low = if half == 0 {
+                        packed & 0x0f
+                    } else {
+                        packed >> 4
+                    };
+                    let high = if high_bits[index] & high_mask != 0 {
+                        16
+                    } else {
+                        0
+                    };
+                    output
+                        .push(delta * scale as f32 * (low + high) as f32 - delta_min * min as f32);
+                }
+            }
+        }
+    }
+    Ok(output)
 }
 
 pub fn dequantize_q6_k(data: &[u8], element_count: usize) -> Result<Vec<f32>> {
@@ -147,6 +191,21 @@ fn dot_row(kind: GgmlType, data: &[u8], input: &[f32]) -> Result<f32> {
             }
             Ok(sum)
         }
+        GgmlType::Q5K => {
+            validate_blocks(
+                data,
+                input.len(),
+                Q5_K_BLOCK_VALUES,
+                Q5_K_BLOCK_BYTES,
+                "Q5_K row",
+            )?;
+            let dequantized = dequantize_q5_k(data, input.len())?;
+            Ok(dequantized
+                .iter()
+                .zip(input)
+                .map(|(weight, value)| weight * value)
+                .sum())
+        }
         GgmlType::Q8_0 => {
             validate_blocks(
                 data,
@@ -254,6 +313,7 @@ fn scale_min(index: usize, scales: &[u8]) -> (u8, u8) {
 fn row_bytes(kind: GgmlType, cols: usize) -> Result<usize> {
     let (block_values, block_bytes) = match kind {
         GgmlType::Q4K => (Q4_K_BLOCK_VALUES, Q4_K_BLOCK_BYTES),
+        GgmlType::Q5K => (Q5_K_BLOCK_VALUES, Q5_K_BLOCK_BYTES),
         GgmlType::Q8_0 => (Q8_0_BLOCK_VALUES, Q8_0_BLOCK_BYTES),
         GgmlType::Q6K => (Q6_K_BLOCK_VALUES, Q6_K_BLOCK_BYTES),
         _ => bail!("unsupported packed matrix type: {kind:?}"),
@@ -335,6 +395,31 @@ mod tests {
             expert_matvec(GgmlType::Q4K, &experts, [2, 1, 256], 1, &input).unwrap(),
             output
         );
+    }
+
+    #[test]
+    fn dequantizes_q5_k_and_computes_matvec() {
+        let mut block = vec![0; Q5_K_BLOCK_BYTES];
+        block[0..2].copy_from_slice(&half::f16::from_f32(0.5).to_bits().to_le_bytes());
+        block[2..4].copy_from_slice(&half::f16::from_f32(0.25).to_bits().to_le_bytes());
+        block[4..8].fill(1);
+        block[8..12].fill(2);
+        block[12..16].fill(0x21);
+        for (index, value) in block[16..48].iter_mut().enumerate() {
+            *value = index as u8;
+        }
+        for (index, value) in block[48..].iter_mut().enumerate() {
+            let low = (index % 16) as u8;
+            *value = low | ((15 - low) << 4);
+        }
+
+        let values = dequantize_q5_k(&block, 256).unwrap();
+        assert_eq!(values[0], -0.5);
+        assert_eq!(values[1], 8.0);
+        assert_eq!(values[32], 7.0);
+        assert_eq!(values[68], 9.5);
+        let output = matvec(GgmlType::Q5K, &block, 1, 256, &vec![1.0; 256]).unwrap();
+        assert!((output[0] - values.iter().sum::<f32>()).abs() < 1e-4);
     }
 
     #[test]

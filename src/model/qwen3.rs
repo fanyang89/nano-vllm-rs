@@ -687,6 +687,8 @@ impl GgufRepo {
             }
             GgmlType::Q4K => crate::quant::dequantize_q4_k(data, elem_count)
                 .with_context(|| format!("failed to dequantize GGUF tensor {key}")),
+            GgmlType::Q5K => crate::quant::dequantize_q5_k(data, elem_count)
+                .with_context(|| format!("failed to dequantize GGUF tensor {key}")),
             GgmlType::Q6K => crate::quant::dequantize_q6_k(data, elem_count)
                 .with_context(|| format!("failed to dequantize GGUF tensor {key}")),
             other => Err(anyhow!("unsupported GGUF tensor type for {key}: {other:?}")),
@@ -737,6 +739,7 @@ fn is_supported_gguf_tensor_type(kind: GgmlType) -> bool {
             | GgmlType::Q8_0
             | GgmlType::Q8_1
             | GgmlType::Q4K
+            | GgmlType::Q5K
             | GgmlType::Q6K
     )
 }
