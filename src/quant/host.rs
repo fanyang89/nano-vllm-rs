@@ -305,26 +305,33 @@ fn dot_q4_k_q8_k_avx2(weights: &[u8], activations: &[u8]) -> f32 {
         let quants = &weight[16..];
         let activation_scale = read_f32(activation, 0);
         let activation_quants = &activation[4..4 + Q8_K_BLOCK_VALUES];
-        let mut scaled_dot = 0_i32;
-        let mut min_dot = 0_i32;
+        let mut scaled_dot = _mm256_setzero_si256();
 
-        for group in 0..8 {
-            let (scale, min) = scale_min(group, scales);
-            let quant_base = group / 2 * 32;
-            let activation_base = group * 32;
-            let packed = load_256(quants, quant_base);
-            let activation_values = load_256(activation_quants, activation_base);
-            let quant = if group % 2 == 0 {
-                _mm256_and_si256(packed, nibble_mask)
-            } else {
-                _mm256_and_si256(_mm256_srli_epi16::<4>(packed), nibble_mask)
-            };
-            scaled_dot += scale as i32 * dot_u8_i8_32(quant, activation_values);
-            min_dot += min as i32
-                * (q8_k_block_sum(activation, group * 2)
-                    + q8_k_block_sum(activation, group * 2 + 1));
+        for chunk in 0..4 {
+            let low_group = chunk * 2;
+            let high_group = low_group + 1;
+            let (low_scale, _) = scale_min(low_group, scales);
+            let (high_scale, _) = scale_min(high_group, scales);
+            let packed = load_256(quants, chunk * 32);
+            let low = _mm256_and_si256(packed, nibble_mask);
+            let high = _mm256_and_si256(_mm256_srli_epi16::<4>(packed), nibble_mask);
+
+            let low_products = scaled_dot_products(
+                low,
+                load_256(activation_quants, low_group * 32),
+                low_scale as i16,
+            );
+            let high_products = scaled_dot_products(
+                high,
+                load_256(activation_quants, high_group * 32),
+                high_scale as i16,
+            );
+            scaled_dot =
+                _mm256_add_epi32(scaled_dot, _mm256_add_epi32(low_products, high_products));
         }
 
+        let scaled_dot = horizontal_sum_i32x8(scaled_dot);
+        let min_dot = min_dot_avx2(scales, activation);
         result += activation_scale * (d * scaled_dot as f32 - dmin * min_dot as f32);
     }
 
@@ -351,11 +358,10 @@ fn dot_q5_k_q8_k_avx2(weights: &[u8], activations: &[u8]) -> f32 {
         let quants = &weight[48..];
         let activation_scale = read_f32(activation, 0);
         let activation_quants = &activation[4..4 + Q8_K_BLOCK_VALUES];
-        let mut scaled_dot = 0_i32;
-        let mut min_dot = 0_i32;
+        let mut scaled_dot = _mm256_setzero_si256();
 
         for group in 0..8 {
-            let (scale, min) = scale_min(group, scales);
+            let (scale, _) = scale_min(group, scales);
             let quant_base = group / 2 * 32;
             let activation_base = group * 32;
             let packed = load_256(quants, quant_base);
@@ -371,12 +377,14 @@ fn dot_q5_k_q8_k_avx2(weights: &[u8], activations: &[u8]) -> f32 {
                 high_value,
             );
             let quant = _mm256_or_si256(low, high);
-            scaled_dot += scale as i32 * dot_u8_i8_32(quant, activation_values);
-            min_dot += min as i32
-                * (q8_k_block_sum(activation, group * 2)
-                    + q8_k_block_sum(activation, group * 2 + 1));
+            scaled_dot = _mm256_add_epi32(
+                scaled_dot,
+                scaled_dot_products(quant, activation_values, scale as i16),
+            );
         }
 
+        let scaled_dot = horizontal_sum_i32x8(scaled_dot);
+        let min_dot = min_dot_avx2(scales, activation);
         result += activation_scale * (d * scaled_dot as f32 - dmin * min_dot as f32);
     }
 
@@ -399,7 +407,7 @@ fn dot_q6_k_q8_k_avx2(weights: &[u8], activations: &[u8]) -> f32 {
         let d = read_f16(weight, 208);
         let activation_scale = read_f32(activation, 0);
         let activation_quants = &activation[4..4 + Q8_K_BLOCK_VALUES];
-        let mut scaled_dot = 0_i32;
+        let mut scaled_dot = _mm256_setzero_si256();
 
         for chunk in 0..8 {
             let half = chunk / 4;
@@ -420,14 +428,19 @@ fn dot_q6_k_q8_k_avx2(weights: &[u8], activations: &[u8]) -> f32 {
                 _ => unreachable!(),
             };
             let quant = _mm256_or_si256(low, _mm256_slli_epi16::<4>(high));
-            let (dot_low, dot_high) = dot_u8_i8_16x2(quant, activation_values);
             let group = chunk * 2;
-            let scale_low = weight[192 + group] as i8 as i32;
-            let scale_high = weight[192 + group + 1] as i8 as i32;
-            scaled_dot += scale_low * (dot_low - 32 * q8_k_block_sum(activation, group))
-                + scale_high * (dot_high - 32 * q8_k_block_sum(activation, group + 1));
+            let scales = _mm256_set_m128i(
+                _mm_set1_epi16(weight[192 + group + 1] as i8 as i16),
+                _mm_set1_epi16(weight[192 + group] as i8 as i16),
+            );
+            let pairs = _mm256_maddubs_epi16(quant, activation_values);
+            scaled_dot = _mm256_add_epi32(scaled_dot, _mm256_madd_epi16(pairs, scales));
         }
 
+        let q8_sums = load_256(activation, 4 + Q8_K_BLOCK_VALUES);
+        let scales = _mm256_cvtepi8_epi16(load_128(weight, 192));
+        let offset = _mm256_slli_epi32::<5>(_mm256_madd_epi16(q8_sums, scales));
+        let scaled_dot = horizontal_sum_i32x8(_mm256_sub_epi32(scaled_dot, offset));
         result += d * activation_scale * scaled_dot as f32;
     }
 
@@ -444,25 +457,57 @@ fn load_256(bytes: &[u8], offset: usize) -> std::arch::x86_64::__m256i {
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-fn dot_u8_i8_32(unsigned: std::arch::x86_64::__m256i, signed: std::arch::x86_64::__m256i) -> i32 {
-    let (low, high) = dot_u8_i8_16x2(unsigned, signed);
-    low + high
+fn load_128(bytes: &[u8], offset: usize) -> std::arch::x86_64::__m128i {
+    let bytes = &bytes[offset..][..16];
+    // SAFETY: the safe slice operations above established a 16-byte range, and loadu is unaligned.
+    unsafe { std::arch::x86_64::_mm_loadu_si128(bytes.as_ptr().cast()) }
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-fn dot_u8_i8_16x2(
+fn scaled_dot_products(
     unsigned: std::arch::x86_64::__m256i,
     signed: std::arch::x86_64::__m256i,
-) -> (i32, i32) {
+    scale: i16,
+) -> std::arch::x86_64::__m256i {
     use std::arch::x86_64::*;
 
     let pairs = _mm256_maddubs_epi16(unsigned, signed);
-    let quads = _mm256_madd_epi16(pairs, _mm256_set1_epi16(1));
-    (
-        horizontal_sum_i32(_mm256_castsi256_si128(quads)),
-        horizontal_sum_i32(_mm256_extracti128_si256::<1>(quads)),
-    )
+    _mm256_madd_epi16(pairs, _mm256_set1_epi16(scale))
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn min_dot_avx2(scales: &[u8], activation: &[u8]) -> i32 {
+    use std::arch::x86_64::*;
+
+    let mut mins = [0_i16; 16];
+    for group in 0..8 {
+        let min = scale_min(group, scales).1 as i16;
+        mins[group * 2] = min;
+        mins[group * 2 + 1] = min;
+    }
+    let mins = load_256_i16(&mins);
+    let q8_sums = load_256(activation, 4 + Q8_K_BLOCK_VALUES);
+    horizontal_sum_i32x8(_mm256_madd_epi16(mins, q8_sums))
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn load_256_i16(values: &[i16; 16]) -> std::arch::x86_64::__m256i {
+    // SAFETY: the fixed-size array provides 32 readable bytes, and loadu is unaligned.
+    unsafe { std::arch::x86_64::_mm256_loadu_si256(values.as_ptr().cast()) }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn horizontal_sum_i32x8(values: std::arch::x86_64::__m256i) -> i32 {
+    use std::arch::x86_64::*;
+
+    horizontal_sum_i32(_mm_add_epi32(
+        _mm256_castsi256_si128(values),
+        _mm256_extracti128_si256::<1>(values),
+    ))
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -686,23 +731,50 @@ mod tests {
         scalar_dot: fn(&[u8], &[u8]) -> f32,
         avx2_dot: unsafe fn(&[u8], &[u8]) -> f32,
     ) {
-        for seed in [7, 0x8765_4321, 0xc001_d00d] {
-            let mut state = seed;
-            let mut weights = random_bytes(&mut state, block_bytes * 7);
-            set_weight_scales(&mut weights, block_bytes);
-            let input: Vec<f32> = (0..Q8_K_BLOCK_VALUES * 7)
-                .map(|_| (next_u32(&mut state) as i32 as f32) / i32::MAX as f32 * 5.0)
-                .collect();
-            let activations = quantize_q8_k(&input).unwrap();
-            let expected = scalar_dot(&weights, &activations);
-            // SAFETY: the test checked AVX2 support and constructed complete packed blocks.
-            let actual = unsafe { avx2_dot(&weights, &activations) };
-            let tolerance = expected.abs().max(1.0) * 1e-6;
-            assert!(
-                (actual - expected).abs() <= tolerance,
-                "AVX2 {actual}, scalar {expected}, tolerance {tolerance}, seed {seed:#x}"
-            );
+        for seed in [7, 0x1234_5678, 0x8765_4321, 0xc001_d00d, 0xdead_beef] {
+            for (blocks, raw_q8) in [(1, false), (2, true), (7, false), (16, true)] {
+                let mut state = seed;
+                let mut weights = random_bytes(&mut state, block_bytes * blocks);
+                set_weight_scales(&mut weights, block_bytes);
+                let activations = if raw_q8 {
+                    random_q8_k(&mut state, blocks)
+                } else {
+                    let input: Vec<f32> = (0..Q8_K_BLOCK_VALUES * blocks)
+                        .map(|_| (next_u32(&mut state) as i32 as f32) / i32::MAX as f32 * 5.0)
+                        .collect();
+                    quantize_q8_k(&input).unwrap()
+                };
+                let expected = scalar_dot(&weights, &activations);
+                // SAFETY: the test checked AVX2 support and constructed complete packed blocks.
+                let actual = unsafe { avx2_dot(&weights, &activations) };
+                let tolerance = expected.abs().max(1.0) * 1e-6;
+                assert!(
+                    (actual - expected).abs() <= tolerance,
+                    "AVX2 {actual}, scalar {expected}, tolerance {tolerance}, seed {seed:#x}, blocks {blocks}, raw Q8_K {raw_q8}"
+                );
+            }
         }
+    }
+
+    fn random_q8_k(state: &mut u32, blocks: usize) -> Vec<u8> {
+        let mut output = vec![0; Q8_K_BLOCK_BYTES * blocks];
+        for block in output.chunks_exact_mut(Q8_K_BLOCK_BYTES) {
+            let scale = (next_u32(state) % 1000 + 1) as f32 * 1e-4;
+            block[..4].copy_from_slice(&scale.to_le_bytes());
+            for quant in &mut block[4..4 + Q8_K_BLOCK_VALUES] {
+                *quant = next_u32(state) as u8;
+            }
+            for group in 0..Q8_K_BLOCK_VALUES / 16 {
+                let start = 4 + group * 16;
+                let sum: i16 = block[start..start + 16]
+                    .iter()
+                    .map(|&quant| quant as i8 as i16)
+                    .sum();
+                let offset = 4 + Q8_K_BLOCK_VALUES + group * 2;
+                block[offset..offset + 2].copy_from_slice(&sum.to_le_bytes());
+            }
+        }
+        output
     }
 
     fn set_weight_scales(weights: &mut [u8], block_bytes: usize) {
