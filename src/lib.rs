@@ -7,6 +7,7 @@ pub mod sampling_params;
 pub mod engine;
 pub mod layers;
 pub mod model;
+pub mod quant;
 pub mod utils;
 
 pub mod server;

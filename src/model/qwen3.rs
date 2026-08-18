@@ -1,11 +1,11 @@
 use std::marker::PhantomData;
 use std::sync::{Arc, Mutex};
 
-use anyhow::{Context, Result, anyhow, ensure};
+use anyhow::{anyhow, ensure, Context, Result};
 use burn::tensor::activation::silu;
-use burn::tensor::{DType, Element, Int, Tensor, TensorData, backend::Backend};
+use burn::tensor::{backend::Backend, DType, Element, Int, Tensor, TensorData};
 use ggml_quants::{DataBlock, Quantize};
-use safetensors::{Dtype, SafeTensors, tensor::TensorView};
+use safetensors::{tensor::TensorView, Dtype, SafeTensors};
 
 use crate::config::ModelConfig;
 use crate::engine::kv_cache::KvCache;
@@ -547,7 +547,7 @@ impl GgufRepo {
             .map(|info| (info.name.clone(), info.kind))
         {
             return Err(anyhow!(
-                "unsupported GGUF tensor type for {name}: {kind:?}; supported GGUF tensor types are F32, F16, BF16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q8_1, Q6K"
+                "unsupported GGUF tensor type for {name}: {kind:?}; supported GGUF tensor types are F32, F16, BF16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q8_1, Q4K, Q6K"
             ));
         }
         eprintln!(
@@ -680,12 +680,13 @@ impl GgufRepo {
             GgmlType::Q5_1 => {
                 dequantize_quant_blocks::<ggml_quants::Q5_1, 32>(key, data, elem_count)
             }
-            GgmlType::Q8_0 => {
-                dequantize_quant_blocks::<ggml_quants::Q8_0, 32>(key, data, elem_count)
-            }
+            GgmlType::Q8_0 => crate::quant::dequantize_q8_0(data, elem_count)
+                .with_context(|| format!("failed to dequantize GGUF tensor {key}")),
             GgmlType::Q8_1 => {
                 dequantize_quant_blocks::<ggml_quants::Q8_1, 32>(key, data, elem_count)
             }
+            GgmlType::Q4K => crate::quant::dequantize_q4_k(data, elem_count)
+                .with_context(|| format!("failed to dequantize GGUF tensor {key}")),
             GgmlType::Q6K => dequantize_q6_k(key, data, elem_count),
             other => Err(anyhow!("unsupported GGUF tensor type for {key}: {other:?}")),
         }
@@ -786,6 +787,7 @@ fn is_supported_gguf_tensor_type(kind: GgmlType) -> bool {
             | GgmlType::Q5_1
             | GgmlType::Q8_0
             | GgmlType::Q8_1
+            | GgmlType::Q4K
             | GgmlType::Q6K
     )
 }
