@@ -1,4 +1,4 @@
-use anyhow::{ensure, Context, Result};
+use anyhow::{Context, Result, ensure};
 
 #[cfg(any(feature = "cpu", feature = "cuda"))]
 use burn::tensor::{Element, Tensor, TensorData};
@@ -9,6 +9,8 @@ use crate::gguf::GgufFile;
 #[cfg(any(feature = "cpu", feature = "cuda"))]
 use crate::quant::cube::{PackedQuantizedExperts, PackedQuantizedWeight, QuantizedMatmulBackend};
 
+#[cfg(any(feature = "cpu", feature = "cuda"))]
+pub mod full_attention;
 pub mod gated_delta;
 
 const ARCHITECTURE: &str = "qwen35moe";
@@ -318,7 +320,7 @@ impl<B: QuantizedMatmulBackend> GgufLinear<B> {
         let rows = info.shape[0];
         let cols = info.shape[1];
         match info.kind {
-            GgmlType::Q4K | GgmlType::Q6K | GgmlType::Q8_0 => Ok(Self::Packed(
+            GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K | GgmlType::Q8_0 => Ok(Self::Packed(
                 PackedQuantizedWeight::new(
                     gguf.tensor_data(name)?.to_vec(),
                     info.kind,
@@ -337,7 +339,7 @@ impl<B: QuantizedMatmulBackend> GgufLinear<B> {
                 ))
             }
             kind => anyhow::bail!(
-                "unsupported qwen35moe linear tensor type for {name}: {kind:?}; expected F32, Q4K, Q6K, or Q8_0"
+                "unsupported qwen35moe linear tensor type for {name}: {kind:?}; expected F32, Q4K, Q5K, Q6K, or Q8_0"
             ),
         }
     }
@@ -364,7 +366,10 @@ pub fn load_packed_experts<B: QuantizedMatmulBackend>(
         info.shape
     );
     ensure!(
-        matches!(info.kind, GgmlType::Q4K | GgmlType::Q6K | GgmlType::Q8_0),
+        matches!(
+            info.kind,
+            GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K | GgmlType::Q8_0
+        ),
         "unsupported packed expert tensor type for {name}: {:?}",
         info.kind
     );
@@ -568,7 +573,11 @@ mod tests {
                         assert!(
                             matches!(
                                 info.kind,
-                                GgmlType::F32 | GgmlType::Q4K | GgmlType::Q6K | GgmlType::Q8_0
+                                GgmlType::F32
+                                    | GgmlType::Q4K
+                                    | GgmlType::Q5K
+                                    | GgmlType::Q6K
+                                    | GgmlType::Q8_0
                             ),
                             "unsupported real tensor kind for {name}: {:?}",
                             info.kind
@@ -595,8 +604,33 @@ mod tests {
                     query_norm,
                     key_norm,
                 } => {
-                    for name in [query, key, value, output, query_norm, key_norm] {
-                        gguf.tensor_info(&name).unwrap();
+                    let query_dim = config.num_attention_heads * config.head_dim;
+                    let kv_dim = config.num_key_value_heads * config.head_dim;
+                    for (name, shape) in [
+                        (query, vec![2 * query_dim, config.hidden_size]),
+                        (key, vec![kv_dim, config.hidden_size]),
+                        (value, vec![kv_dim, config.hidden_size]),
+                        (output, vec![config.hidden_size, query_dim]),
+                    ] {
+                        let info = gguf.tensor_info(&name).unwrap();
+                        assert_eq!(info.shape, shape);
+                        assert!(
+                            matches!(
+                                info.kind,
+                                GgmlType::F32
+                                    | GgmlType::Q4K
+                                    | GgmlType::Q5K
+                                    | GgmlType::Q6K
+                                    | GgmlType::Q8_0
+                            ),
+                            "unsupported real tensor kind for {name}: {:?}",
+                            info.kind
+                        );
+                    }
+                    for name in [query_norm, key_norm] {
+                        let info = gguf.tensor_info(&name).unwrap();
+                        assert_eq!(info.shape, [config.head_dim]);
+                        assert_eq!(info.kind, GgmlType::F32);
                     }
                 }
             }
