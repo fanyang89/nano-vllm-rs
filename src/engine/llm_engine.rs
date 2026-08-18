@@ -2,11 +2,9 @@ use std::collections::HashMap;
 use std::time::Instant;
 
 use anyhow::Result;
-use burn::tensor::backend::Backend;
 use indicatif::{ProgressBar, ProgressStyle};
 use serde::Deserialize;
 
-use crate::backend::BackendMemoryKind;
 #[cfg(feature = "cpu")]
 use crate::backend::CpuBackend;
 #[cfg(feature = "cuda")]
@@ -15,7 +13,7 @@ use crate::backend::CudaBackend;
 use crate::backend::RocmBackend;
 use crate::chat::{format_single_prompt, ChatFormat};
 use crate::config::{EngineConfig, ModelConfig};
-use crate::engine::model_runner::ModelRunner;
+use crate::engine::model_runner::{ModelRunner, ModelRunnerBackend};
 use crate::engine::scheduler::Scheduler;
 use crate::engine::sequence::Sequence;
 use crate::sampling_params::SamplingParams;
@@ -83,7 +81,7 @@ pub enum LLMEngine {
     Rocm(LLMEngineImpl<RocmBackend>),
 }
 
-pub struct LLMEngineImpl<B: Backend<IntElem = i32> + BackendMemoryKind> {
+pub struct LLMEngineImpl<B: ModelRunnerBackend> {
     tokenizer: tokenizers::Tokenizer,
     scheduler: Scheduler,
     model_runner: ModelRunner<B>,
@@ -450,7 +448,7 @@ fn update_progress_message(pb: &ProgressBar, progress: &ProgressConfig, stats: &
     ));
 }
 
-impl<B: Backend<IntElem = i32> + BackendMemoryKind> LLMEngineImpl<B> {
+impl<B: ModelRunnerBackend> LLMEngineImpl<B> {
     fn new(model_path: &str, device: B::Device) -> Result<Self> {
         let model_path = std::path::PathBuf::from(model_path);
         let model_config = ModelConfig::from_dir(&model_path)?;

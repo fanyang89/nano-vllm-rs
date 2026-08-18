@@ -7,17 +7,175 @@ use crate::engine::kv_cache::KvCache;
 use crate::engine::sequence::Sequence;
 use crate::layers::sampler;
 use crate::model::qwen3::Qwen3ForCausalLM;
+#[cfg(any(feature = "cpu", feature = "cuda"))]
+use crate::model::qwen35moe::causal_lm::{Qwen35MoeCache, Qwen35MoeForCausalLM};
+#[cfg(any(feature = "cpu", feature = "cuda"))]
+use crate::model::qwen35moe::gated_delta::cube::GatedDeltaBackend;
+#[cfg(any(feature = "cpu", feature = "cuda"))]
+use crate::quant::cube::QuantizedMatmulBackend;
 use crate::utils::context::AttentionContext;
 use crate::utils::profiler::{self, Scope};
 
-pub struct ModelRunner<B: Backend<IntElem = i32> + BackendMemoryKind> {
+pub trait RunnableModel<B: Backend<IntElem = i32>>: Send {
+    fn forward(
+        &mut self,
+        input_ids: Tensor<B, 1, Int>,
+        positions: Tensor<B, 1, Int>,
+        context: &AttentionContext<B>,
+    ) -> Result<Tensor<B, 2>>;
+
+    fn compute_logits(
+        &self,
+        hidden: Tensor<B, 2>,
+        context: &AttentionContext<B>,
+    ) -> Result<Tensor<B, 2>>;
+
+    fn clear_sequences(&mut self, seq_ids: &[usize]);
+}
+
+pub trait ModelRunnerBackend: Backend<IntElem = i32> + BackendMemoryKind + Sized + 'static {
+    fn load_qwen35moe(
+        model_path: &std::path::Path,
+        num_blocks: usize,
+        block_size: usize,
+        device: &Self::Device,
+    ) -> Result<Box<dyn RunnableModel<Self>>>;
+}
+
+struct Qwen3Runtime<B: Backend<IntElem = i32>> {
     model: Qwen3ForCausalLM<B>,
     kv_caches: Vec<KvCache<B>>,
+}
+
+impl<B: Backend<IntElem = i32>> RunnableModel<B> for Qwen3Runtime<B> {
+    fn forward(
+        &mut self,
+        input_ids: Tensor<B, 1, Int>,
+        positions: Tensor<B, 1, Int>,
+        context: &AttentionContext<B>,
+    ) -> Result<Tensor<B, 2>> {
+        self.model
+            .forward(&input_ids, &positions, &mut self.kv_caches, context)
+    }
+
+    fn compute_logits(
+        &self,
+        hidden: Tensor<B, 2>,
+        context: &AttentionContext<B>,
+    ) -> Result<Tensor<B, 2>> {
+        self.model.compute_logits(&hidden, context)
+    }
+
+    fn clear_sequences(&mut self, seq_ids: &[usize]) {
+        for seq_id in seq_ids {
+            for cache in &mut self.kv_caches {
+                cache.clear_sequence(*seq_id);
+            }
+        }
+    }
+}
+
+#[cfg(any(feature = "cpu", feature = "cuda"))]
+struct Qwen35MoeRuntime<B: QuantizedMatmulBackend<IntElem = i32> + GatedDeltaBackend> {
+    model: Qwen35MoeForCausalLM<B>,
+    cache: Qwen35MoeCache<B>,
+}
+
+#[cfg(any(feature = "cpu", feature = "cuda"))]
+impl<B> RunnableModel<B> for Qwen35MoeRuntime<B>
+where
+    B: QuantizedMatmulBackend<IntElem = i32> + GatedDeltaBackend,
+    B::PackedWeight: Send,
+{
+    fn forward(
+        &mut self,
+        input_ids: Tensor<B, 1, Int>,
+        positions: Tensor<B, 1, Int>,
+        context: &AttentionContext<B>,
+    ) -> Result<Tensor<B, 2>> {
+        self.model
+            .forward(input_ids, &positions, &mut self.cache, context)
+    }
+
+    fn compute_logits(
+        &self,
+        hidden: Tensor<B, 2>,
+        context: &AttentionContext<B>,
+    ) -> Result<Tensor<B, 2>> {
+        Ok(self.model.compute_logits(hidden, context))
+    }
+
+    fn clear_sequences(&mut self, seq_ids: &[usize]) {
+        self.cache.clear_sequences(seq_ids);
+    }
+}
+
+#[cfg(any(feature = "cpu", feature = "cuda"))]
+fn load_qwen35moe_runtime<B>(
+    model_path: &std::path::Path,
+    num_blocks: usize,
+    block_size: usize,
+    device: &B::Device,
+) -> Result<Box<dyn RunnableModel<B>>>
+where
+    B: QuantizedMatmulBackend<IntElem = i32> + GatedDeltaBackend + 'static,
+    B::PackedWeight: Send,
+{
+    anyhow::ensure!(
+        model_path
+            .extension()
+            .is_some_and(|extension| extension == "gguf"),
+        "qwen35moe currently requires a GGUF model file"
+    );
+    let gguf = crate::gguf::GgufFile::open(model_path)?;
+    let model = Qwen35MoeForCausalLM::<B>::load(&gguf, device)?;
+    let cache = model.create_cache(num_blocks, block_size, device);
+    Ok(Box::new(Qwen35MoeRuntime { model, cache }))
+}
+
+#[cfg(feature = "cpu")]
+impl ModelRunnerBackend for crate::backend::CpuBackend {
+    fn load_qwen35moe(
+        model_path: &std::path::Path,
+        num_blocks: usize,
+        block_size: usize,
+        device: &Self::Device,
+    ) -> Result<Box<dyn RunnableModel<Self>>> {
+        load_qwen35moe_runtime(model_path, num_blocks, block_size, device)
+    }
+}
+
+#[cfg(feature = "cuda")]
+impl ModelRunnerBackend for crate::backend::CudaBackend {
+    fn load_qwen35moe(
+        model_path: &std::path::Path,
+        num_blocks: usize,
+        block_size: usize,
+        device: &Self::Device,
+    ) -> Result<Box<dyn RunnableModel<Self>>> {
+        load_qwen35moe_runtime(model_path, num_blocks, block_size, device)
+    }
+}
+
+#[cfg(feature = "rocm")]
+impl ModelRunnerBackend for crate::backend::RocmBackend {
+    fn load_qwen35moe(
+        _model_path: &std::path::Path,
+        _num_blocks: usize,
+        _block_size: usize,
+        _device: &Self::Device,
+    ) -> Result<Box<dyn RunnableModel<Self>>> {
+        anyhow::bail!("qwen35moe is not yet supported on ROCm")
+    }
+}
+
+pub struct ModelRunner<B: ModelRunnerBackend> {
+    model: Box<dyn RunnableModel<B>>,
     block_size: usize,
     device: B::Device,
 }
 
-impl<B: Backend<IntElem = i32> + BackendMemoryKind> ModelRunner<B> {
+impl<B: ModelRunnerBackend> ModelRunner<B> {
     pub fn new(
         engine_config: &mut EngineConfig,
         model_config: &ModelConfig,
@@ -28,16 +186,27 @@ impl<B: Backend<IntElem = i32> + BackendMemoryKind> ModelRunner<B> {
         guard_cuda_memory_plan::<B>(engine_config, model_config)?;
         log_engine_config::<B>(engine_config, model_config);
 
-        let model_path = &engine_config.model_path;
-        let model = Qwen3ForCausalLM::<B>::new(model_config, model_path, &device)?;
-
-        let (kv_caches, num_blocks) =
-            Self::allocate_kv_cache(engine_config, model_config, &model, &device)?;
+        let num_blocks = planned_blocks(engine_config);
+        let model: Box<dyn RunnableModel<B>> = if model_config.model_type.as_deref()
+            == Some("qwen35moe")
+        {
+            B::load_qwen35moe(
+                &engine_config.model_path,
+                num_blocks,
+                engine_config.kvcache_block_size,
+                &device,
+            )?
+        } else {
+            let model =
+                Qwen3ForCausalLM::<B>::new(model_config, &engine_config.model_path, &device)?;
+            let kv_caches =
+                Self::allocate_kv_cache(engine_config, model_config, model.num_layers(), &device);
+            Box::new(Qwen3Runtime { model, kv_caches })
+        };
         engine_config.num_kvcache_blocks = num_blocks;
 
         Ok(Self {
             model,
-            kv_caches,
             block_size: engine_config.kvcache_block_size,
             device,
         })
@@ -46,10 +215,9 @@ impl<B: Backend<IntElem = i32> + BackendMemoryKind> ModelRunner<B> {
     fn allocate_kv_cache(
         engine_config: &EngineConfig,
         model_config: &ModelConfig,
-        model: &Qwen3ForCausalLM<B>,
+        num_layers: usize,
         device: &B::Device,
-    ) -> Result<(Vec<KvCache<B>>, usize)> {
-        let num_layers = model.num_layers();
+    ) -> Vec<KvCache<B>> {
         let num_kv_heads = model_config.num_key_value_heads;
         let head_dim = model_config.head_dim();
         let block_size = engine_config.kvcache_block_size;
@@ -69,7 +237,7 @@ impl<B: Backend<IntElem = i32> + BackendMemoryKind> ModelRunner<B> {
             ));
         }
 
-        Ok((kv_caches, num_blocks))
+        kv_caches
     }
 
     fn int_tensor_1d(&self, data: Vec<i32>) -> Tensor<B, 1, Int> {
@@ -256,14 +424,12 @@ impl<B: Backend<IntElem = i32> + BackendMemoryKind> ModelRunner<B> {
         };
 
         let _scope = Scope::new("model_forward");
-        let hidden_states =
-            self.model
-                .forward(&input_ids, &positions, &mut self.kv_caches, &ctx)?;
+        let hidden_states = self.model.forward(input_ids, positions, &ctx)?;
         profiler::sync_backend::<B>(&self.device)?;
 
         drop(_scope);
         let _scope = Scope::new("compute_logits");
-        let logits = self.model.compute_logits(&hidden_states, &ctx)?;
+        let logits = self.model.compute_logits(hidden_states, &ctx)?;
         profiler::sync_backend::<B>(&self.device)?;
         let do_sample = seqs.first().is_none_or(|s| s.do_sample);
         debug_assert!(seqs.iter().all(|s| s.do_sample == do_sample));
@@ -276,12 +442,15 @@ impl<B: Backend<IntElem = i32> + BackendMemoryKind> ModelRunner<B> {
     }
 
     pub fn clear_sequences(&mut self, seq_ids: &[usize]) {
-        for &seq_id in seq_ids {
-            for cache in &mut self.kv_caches {
-                cache.clear_sequence(seq_id);
-            }
-        }
+        self.model.clear_sequences(seq_ids);
     }
+}
+
+fn planned_blocks(engine_config: &EngineConfig) -> usize {
+    let max_blocks_per_seq = engine_config
+        .max_model_len
+        .div_ceil(engine_config.kvcache_block_size);
+    (max_blocks_per_seq * engine_config.max_num_seqs).min(1024)
 }
 
 #[cfg(feature = "cuda")]
@@ -343,6 +512,52 @@ fn estimate_model_weight_bytes<B: Backend>(model_config: &ModelConfig) -> u128 {
 
     (embeddings + lm_head + layer_weights * model_config.num_hidden_layers as u128 + final_norm)
         * bytes_per_elem
+}
+
+#[cfg(feature = "cuda")]
+fn qwen35_memory_components<B: Backend>(
+    engine_config: &EngineConfig,
+) -> Result<(u128, u128, u128)> {
+    let gguf = crate::gguf::GgufFile::open(&engine_config.model_path)?;
+    let config = crate::model::qwen35moe::Qwen35MoeConfig::from_gguf(&gguf)?;
+    let device_weights = gguf
+        .tensors()
+        .values()
+        .filter(|tensor| {
+            !tensor.name.contains(".ffn_") || tensor.name.ends_with(".ffn_norm.weight")
+        })
+        .map(|tensor| tensor.byte_len.div_ceil(4) as u128 * 4)
+        .sum();
+
+    let num_gdn_layers = config
+        .layer_kinds
+        .iter()
+        .filter(|&&kind| kind == crate::model::qwen35moe::LayerKind::GatedDeltaNet)
+        .count() as u128;
+    let num_attention_layers = config.num_hidden_layers as u128 - num_gdn_layers;
+    let conv_dim =
+        2 * config.linear_num_key_heads * config.linear_head_dim + config.linear_inner_size;
+    let state_elements_per_layer = conv_dim * config.linear_conv_kernel_dim
+        + config.linear_num_value_heads * config.linear_head_dim * config.linear_head_dim;
+    // One active layer temporarily holds both persistent and batched state.
+    let gdn_state_per_seq = (num_gdn_layers + 1) * state_elements_per_layer as u128 * 4;
+
+    let native_bytes = std::mem::size_of::<B::FloatElem>() as u128;
+    let kv_per_block = num_attention_layers
+        * engine_config.kvcache_block_size as u128
+        * config.num_key_value_heads as u128
+        * config.head_dim as u128
+        * 2
+        * native_bytes;
+    Ok((device_weights, gdn_state_per_seq, kv_per_block))
+}
+
+#[cfg(feature = "cuda")]
+fn qwen35_required_bytes<B: Backend>(engine_config: &EngineConfig) -> Result<u128> {
+    let (weights, state_per_seq, kv_per_block) = qwen35_memory_components::<B>(engine_config)?;
+    Ok(weights
+        + state_per_seq * engine_config.max_num_seqs as u128
+        + kv_per_block * planned_blocks(engine_config) as u128)
 }
 
 #[cfg(feature = "cuda")]
@@ -427,6 +642,42 @@ fn auto_tune_cuda_memory_plan<B: Backend + BackendMemoryKind>(
     let reserve = cuda_memory_reserve_bytes()?;
     let usable = (free as f64 * engine_config.gpu_memory_utilization) as u128;
     let memory_budget = usable.saturating_sub(reserve);
+    if model_config.model_type.as_deref() == Some("qwen35moe") {
+        let original_max_num_seqs = engine_config.max_num_seqs;
+        let original_max_model_len = engine_config.max_model_len;
+        let (weights, state_per_seq, kv_per_block) = qwen35_memory_components::<B>(engine_config)?;
+        let required = |config: &EngineConfig| {
+            weights
+                + state_per_seq * config.max_num_seqs as u128
+                + kv_per_block * planned_blocks(config) as u128
+        };
+        while engine_config.max_num_seqs > 1 && required(engine_config) > memory_budget {
+            engine_config.max_num_seqs -= 1;
+        }
+        if required(engine_config) > memory_budget && !max_model_len_is_explicit {
+            let fixed = weights + state_per_seq * engine_config.max_num_seqs as u128;
+            let available_blocks = memory_budget
+                .saturating_sub(fixed)
+                .checked_div(kv_per_block)
+                .unwrap_or(0) as usize;
+            let blocks_per_seq = (available_blocks / engine_config.max_num_seqs).max(1);
+            engine_config.max_model_len = engine_config
+                .max_model_len
+                .min(blocks_per_seq * engine_config.kvcache_block_size);
+        }
+        if engine_config.max_num_seqs != original_max_num_seqs
+            || engine_config.max_model_len != original_max_model_len
+        {
+            eprintln!(
+                "CUDA autotune: max_num_seqs {} -> {}, max_model_len {} -> {} for qwen35moe hybrid cache.",
+                original_max_num_seqs,
+                engine_config.max_num_seqs,
+                original_max_model_len,
+                engine_config.max_model_len,
+            );
+        }
+        return Ok(());
+    }
     let model_bytes = estimate_model_weight_bytes::<B>(model_config);
     let kv_budget = memory_budget.saturating_sub(model_bytes);
     let bytes_per_block = estimate_kv_cache_bytes_for_blocks::<B>(1, engine_config, model_config);
@@ -493,15 +744,28 @@ fn log_engine_config<B: Backend + BackendMemoryKind>(
     model_config: &ModelConfig,
 ) {
     if B::IS_CUDA {
+        let (model_weights, required) = if model_config.model_type.as_deref() == Some("qwen35moe") {
+            let weights = qwen35_memory_components::<B>(engine_config)
+                .map(|components| components.0)
+                .unwrap_or(0);
+            let required = qwen35_required_bytes::<B>(engine_config).unwrap_or(0);
+            (weights, required)
+        } else {
+            let weights = estimate_model_weight_bytes::<B>(model_config);
+            (
+                weights,
+                weights + estimate_kv_cache_bytes::<B>(engine_config, model_config),
+            )
+        };
         eprintln!(
-            "Engine config: backend=cuda, max_num_seqs={}, max_model_len={}, max_num_batched_tokens={}, kv_block_size={}, kv_blocks={}, estimated_kv_cache={}, estimated_model_weights={}, gpu_memory_utilization={:.2}",
+            "Engine config: backend=cuda, max_num_seqs={}, max_model_len={}, max_num_batched_tokens={}, kv_block_size={}, kv_blocks={}, estimated_model_weights={}, estimated_total_model_memory={}, gpu_memory_utilization={:.2}",
             engine_config.max_num_seqs,
             engine_config.max_model_len,
             engine_config.max_num_batched_tokens,
             engine_config.kvcache_block_size,
             planned_kv_blocks(engine_config),
-            format_gib(estimate_kv_cache_bytes::<B>(engine_config, model_config)),
-            format_gib(estimate_model_weight_bytes::<B>(model_config)),
+            format_gib(model_weights),
+            format_gib(required),
             engine_config.gpu_memory_utilization,
         );
     }
@@ -521,9 +785,20 @@ fn guard_cuda_memory_plan<B: Backend + BackendMemoryKind>(
 
     let (free, total) = cudarc::runtime::result::get_mem_info()
         .map_err(|err| anyhow::anyhow!("failed to query CUDA memory: {err:?}"))?;
-    let kv_bytes = estimate_kv_cache_bytes::<B>(engine_config, model_config);
-    let model_bytes = estimate_model_weight_bytes::<B>(model_config);
-    let required = kv_bytes + model_bytes;
+    let is_qwen35 = model_config.model_type.as_deref() == Some("qwen35moe");
+    let kv_bytes = if is_qwen35 {
+        let (_, _, kv_per_block) = qwen35_memory_components::<B>(engine_config)?;
+        kv_per_block * planned_blocks(engine_config) as u128
+    } else {
+        estimate_kv_cache_bytes::<B>(engine_config, model_config)
+    };
+    let model_bytes = if is_qwen35 {
+        let (weights, state_per_seq, _) = qwen35_memory_components::<B>(engine_config)?;
+        weights + state_per_seq * engine_config.max_num_seqs as u128
+    } else {
+        estimate_model_weight_bytes::<B>(model_config)
+    };
+    let required = model_bytes + kv_bytes;
     let reserve = cuda_memory_reserve_bytes()?;
     let usable = (free as f64 * engine_config.gpu_memory_utilization) as u128;
     let memory_budget = usable.saturating_sub(reserve);
@@ -549,6 +824,55 @@ fn guard_cuda_memory_plan<B: Backend + BackendMemoryKind>(
     );
 
     Ok(())
+}
+
+#[cfg(all(test, feature = "cuda"))]
+mod tests {
+    use super::*;
+    use crate::backend::CudaBackend;
+
+    #[test]
+    #[ignore = "requires NANO_VLLM_TEST_GGUF to point to a sparse qwen35moe GGUF"]
+    fn loads_real_qwen35moe_runner() {
+        let path = std::path::PathBuf::from(
+            std::env::var("NANO_VLLM_TEST_GGUF").expect("NANO_VLLM_TEST_GGUF is not set"),
+        );
+        let model_config = ModelConfig::from_dir(&path).unwrap();
+        let mut engine_config = EngineConfig::new(path, &model_config).unwrap();
+        let _runner =
+            ModelRunner::<CudaBackend>::new(&mut engine_config, &model_config, Default::default())
+                .unwrap();
+
+        assert!(engine_config.num_kvcache_blocks > 0);
+        assert!(!engine_config.enable_prefix_cache);
+    }
+
+    #[test]
+    #[ignore = "requires NANO_VLLM_TEST_GGUF to point to a sparse qwen35moe GGUF"]
+    fn runs_real_qwen35moe_prefill_and_decode() {
+        let path = std::path::PathBuf::from(
+            std::env::var("NANO_VLLM_TEST_GGUF").expect("NANO_VLLM_TEST_GGUF is not set"),
+        );
+        let model_config = ModelConfig::from_dir(&path).unwrap();
+        let mut engine_config = EngineConfig::new(path, &model_config).unwrap();
+        let mut runner =
+            ModelRunner::<CudaBackend>::new(&mut engine_config, &model_config, Default::default())
+                .unwrap();
+        let sampling = crate::sampling_params::SamplingParams::new(1.0, 1, true, false);
+        let mut sequence = Sequence::new(vec![0], &sampling, engine_config.kvcache_block_size);
+        sequence.block_table.push(0);
+
+        let tokens = runner.run(&[&sequence], true).unwrap();
+
+        assert_eq!(tokens.len(), 1);
+        assert!((tokens[0] as usize) < model_config.vocab_size);
+        sequence.append_token(tokens[0]);
+
+        let decoded = runner.run(&[&sequence], false).unwrap();
+
+        assert_eq!(decoded.len(), 1);
+        assert!((decoded[0] as usize) < model_config.vocab_size);
+    }
 }
 
 #[cfg(not(feature = "cuda"))]
