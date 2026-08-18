@@ -1,8 +1,9 @@
-use anyhow::{Result, ensure};
-use burn::tensor::{DType, Element, Int, Tensor, TensorData, backend::Backend};
+use anyhow::{ensure, Result};
+use burn::tensor::{backend::Backend, DType, Element, Int, Tensor, TensorData};
 
 pub struct RotaryEmbedding<B: Backend> {
     head_dim: usize,
+    rotary_dim: usize,
     max_position_embeddings: usize,
     inv_freq: Tensor<B, 1>,
 }
@@ -14,16 +15,35 @@ impl<B: Backend> RotaryEmbedding<B> {
         rope_theta: f64,
         device: &B::Device,
     ) -> Result<Self> {
-        ensure!(head_dim % 2 == 0, "head_dim must be even for RoPE");
-        let half = head_dim / 2;
+        Self::new_partial(
+            head_dim,
+            head_dim,
+            max_position_embeddings,
+            rope_theta,
+            device,
+        )
+    }
+
+    pub fn new_partial(
+        head_dim: usize,
+        rotary_dim: usize,
+        max_position_embeddings: usize,
+        rope_theta: f64,
+        device: &B::Device,
+    ) -> Result<Self> {
+        ensure!(rotary_dim > 0, "rotary_dim must be non-zero");
+        ensure!(rotary_dim % 2 == 0, "rotary_dim must be even for RoPE");
+        ensure!(rotary_dim <= head_dim, "rotary_dim exceeds head_dim");
+        let half = rotary_dim / 2;
         let inv_freq: Vec<f32> = (0..half)
             .map(|i| {
-                let denom = rope_theta.powf((2.0 * i as f64) / head_dim as f64);
+                let denom = rope_theta.powf((2.0 * i as f64) / rotary_dim as f64);
                 (1.0 / denom) as f32
             })
             .collect();
         Ok(Self {
             head_dim,
+            rotary_dim,
             max_position_embeddings,
             inv_freq: Tensor::<B, 1>::from_data(TensorData::new(inv_freq, [half]), device),
         })
@@ -49,7 +69,8 @@ impl<B: Backend> RotaryEmbedding<B> {
 
         let n = q_shape[0];
         let hd = self.head_dim;
-        let half = hd / 2;
+        let rd = self.rotary_dim;
+        let half = rd / 2;
         let native_dtype = <B::FloatElem as Element>::dtype();
 
         let pos = positions
@@ -66,17 +87,56 @@ impl<B: Backend> RotaryEmbedding<B> {
         let q = q.clone().cast(DType::F32);
         let k = k.clone().cast(DType::F32);
         let q1 = q.clone().slice([0..n, 0..q_shape[1], 0..half]);
-        let q2 = q.clone().slice([0..n, 0..q_shape[1], half..hd]);
+        let q2 = q.clone().slice([0..n, 0..q_shape[1], half..rd]);
         let k1 = k.clone().slice([0..n, 0..k_shape[1], 0..half]);
-        let k2 = k.clone().slice([0..n, 0..k_shape[1], half..hd]);
+        let k2 = k.clone().slice([0..n, 0..k_shape[1], half..rd]);
 
         let q_rot_1 = q1.clone() * cos.clone() - q2.clone() * sin.clone();
         let q_rot_2 = q2 * cos.clone() + q1 * sin.clone();
         let k_rot_1 = k1.clone() * cos.clone() - k2.clone() * sin.clone();
         let k_rot_2 = k2 * cos + k1 * sin;
 
-        let q_out = Tensor::<B, 3>::cat(vec![q_rot_1, q_rot_2], 2).cast(native_dtype);
-        let k_out = Tensor::<B, 3>::cat(vec![k_rot_1, k_rot_2], 2).cast(native_dtype);
+        let mut q_parts = vec![q_rot_1, q_rot_2];
+        let mut k_parts = vec![k_rot_1, k_rot_2];
+        if rd < hd {
+            q_parts.push(q.slice([0..n, 0..q_shape[1], rd..hd]));
+            k_parts.push(k.slice([0..n, 0..k_shape[1], rd..hd]));
+        }
+        let q_out = Tensor::<B, 3>::cat(q_parts, 2).cast(native_dtype);
+        let k_out = Tensor::<B, 3>::cat(k_parts, 2).cast(native_dtype);
         Ok((q_out, k_out))
+    }
+}
+
+#[cfg(all(test, feature = "cpu"))]
+mod tests {
+    use super::*;
+    use crate::backend::CpuBackend;
+
+    #[test]
+    fn rotates_only_the_partial_dimension() {
+        let device = Default::default();
+        let rotary = RotaryEmbedding::<CpuBackend>::new_partial(6, 4, 16, 100.0, &device).unwrap();
+        let positions =
+            Tensor::<CpuBackend, 1, Int>::from_data(TensorData::new(vec![1], [1]), &device);
+        let input = Tensor::<CpuBackend, 3>::from_data(
+            TensorData::new(vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0], [1, 1, 6]),
+            &device,
+        );
+
+        let (actual, _) = rotary.forward(&positions, &input, &input).unwrap();
+        let actual = actual.into_data().to_vec::<f32>().unwrap();
+        let expected = vec![
+            1.0 * 1.0_f32.cos() - 3.0 * 1.0_f32.sin(),
+            2.0 * 0.1_f32.cos() - 4.0 * 0.1_f32.sin(),
+            3.0 * 1.0_f32.cos() + 1.0 * 1.0_f32.sin(),
+            4.0 * 0.1_f32.cos() + 2.0 * 0.1_f32.sin(),
+            5.0,
+            6.0,
+        ];
+
+        for (actual, expected) in actual.into_iter().zip(expected) {
+            assert!((actual - expected).abs() < 1e-5, "{actual} != {expected}");
+        }
     }
 }

@@ -136,8 +136,12 @@ impl GatedDeltaState {
 }
 
 fn inverse_l2_norm(values: &[f32]) -> f32 {
-    (values.iter().map(|value| value * value).sum::<f32>() + 1e-6)
+    values
+        .iter()
+        .map(|value| value * value)
+        .sum::<f32>()
         .sqrt()
+        .max(1e-6)
         .recip()
 }
 

@@ -57,8 +57,9 @@ impl<B: QuantizedMatmulBackend<IntElem = i32>> FullAttention<B> {
                 config.num_key_value_heads,
                 config.head_dim,
             ),
-            rotary: RotaryEmbedding::new(
+            rotary: RotaryEmbedding::new_partial(
                 config.head_dim,
+                2 * config.rope_dimension_sections.iter().sum::<usize>(),
                 config.max_position_embeddings,
                 config.rope_theta,
                 device,

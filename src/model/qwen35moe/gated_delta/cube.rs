@@ -24,6 +24,7 @@ pub trait GatedDeltaBackend: burn::tensor::backend::Backend {
         _num_heads: usize,
         key_head_dim: usize,
         value_head_dim: usize,
+        epsilon: f32,
     ) -> (FloatTensor<Self>, FloatTensor<Self>);
 }
 
@@ -62,6 +63,7 @@ pub fn recurrent_delta_step<B: GatedDeltaBackend>(
     decay: BurnTensor<B, 2>,
     beta: BurnTensor<B, 2>,
     state: BurnTensor<B, 4>,
+    epsilon: f32,
 ) -> (BurnTensor<B, 3>, BurnTensor<B, 4>) {
     let [batch_size, num_heads, key_head_dim] = query.dims();
     assert!(num_heads > 0, "gated delta must have at least one head");
@@ -100,6 +102,7 @@ pub fn recurrent_delta_step<B: GatedDeltaBackend>(
         num_heads,
         key_head_dim,
         value_head_dim,
+        epsilon,
     );
     (
         BurnTensor::from_primitive(TensorPrimitive::Float(output)),
@@ -161,6 +164,7 @@ impl<R: CubeRuntime, F: FloatElement, I: IntElement, BT: BoolElement> GatedDelta
         _num_heads: usize,
         key_head_dim: usize,
         value_head_dim: usize,
+        epsilon: f32,
     ) -> (FloatTensor<Self>, FloatTensor<Self>) {
         query.assert_is_on_same_device(&key);
         query.assert_is_on_same_device(&value);
@@ -201,6 +205,7 @@ impl<R: CubeRuntime, F: FloatElement, I: IntElement, BT: BoolElement> GatedDelta
             output.clone().into_tensor_arg(),
             key_head_dim,
             value_head_dim,
+            epsilon,
         );
         (output, state)
     }
@@ -245,6 +250,7 @@ fn recurrent_delta_step_kernel(
     output: &mut Tensor<f32>,
     #[comptime] key_head_dim: usize,
     #[comptime] value_head_dim: usize,
+    epsilon: f32,
 ) {
     let output_index = ABSOLUTE_POS as usize;
     if output_index >= output.len() {
@@ -263,8 +269,8 @@ fn recurrent_delta_step_kernel(
         query_square_sum += query_value * query_value;
         key_square_sum += key_value * key_value;
     }
-    let query_norm = 1.0 / (query_square_sum + 1e-6).sqrt();
-    let key_norm = 1.0 / (key_square_sum + 1e-6).sqrt();
+    let query_norm = 1.0 / query_square_sum.sqrt().max(epsilon);
+    let key_norm = 1.0 / key_square_sum.sqrt().max(epsilon);
     let retention = decay[batch_head].exp();
 
     let mut remembered = 0.0f32;
@@ -335,7 +341,7 @@ mod tests {
         let beta =
             BurnTensor::<CpuBackend, 2>::from_data(TensorData::new(vec![0.5f32], [1, 1]), &device);
         let state = BurnTensor::<CpuBackend, 4>::zeros([1, 1, 2, 2], &device);
-        let (output, state) = recurrent_delta_step(query, key, value, decay, beta, state);
+        let (output, state) = recurrent_delta_step(query, key, value, decay, beta, state, 1e-6);
 
         let mut reference = super::super::GatedDeltaState::new(1, 2, 2);
         let expected = reference
@@ -378,7 +384,7 @@ mod cuda_tests {
         let beta =
             BurnTensor::<CudaBackend, 2>::from_data(TensorData::new(vec![0.5f32], [1, 1]), &device);
         let state = BurnTensor::<CudaBackend, 4>::zeros([1, 1, 2, 2], &device);
-        let (output, state) = recurrent_delta_step(query, key, value, decay, beta, state);
+        let (output, state) = recurrent_delta_step(query, key, value, decay, beta, state, 1e-6);
 
         let mut reference = super::super::GatedDeltaState::new(1, 2, 2);
         let expected = reference
