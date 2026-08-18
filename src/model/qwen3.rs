@@ -687,7 +687,8 @@ impl GgufRepo {
             }
             GgmlType::Q4K => crate::quant::dequantize_q4_k(data, elem_count)
                 .with_context(|| format!("failed to dequantize GGUF tensor {key}")),
-            GgmlType::Q6K => dequantize_q6_k(key, data, elem_count),
+            GgmlType::Q6K => crate::quant::dequantize_q6_k(data, elem_count)
+                .with_context(|| format!("failed to dequantize GGUF tensor {key}")),
             other => Err(anyhow!("unsupported GGUF tensor type for {key}: {other:?}")),
         }
     }
@@ -719,58 +720,6 @@ where
     for chunk in data.chunks_exact(block_size) {
         let block = unsafe { chunk.as_ptr().cast::<Blk>().read_unaligned() };
         out.extend(<Blk as Quantize<f32, N>>::dequantize(&block));
-    }
-    Ok(out)
-}
-
-fn dequantize_q6_k(key: &str, data: &[u8], elem_count: usize) -> Result<Vec<f32>> {
-    const ELEMS_PER_BLOCK: usize = 256;
-    const BYTES_PER_BLOCK: usize = 128 + 64 + 16 + 2;
-
-    ensure!(
-        elem_count % ELEMS_PER_BLOCK == 0,
-        "Q6K tensor {key} element count must be divisible by {ELEMS_PER_BLOCK}"
-    );
-    ensure!(
-        data.len() == elem_count / ELEMS_PER_BLOCK * BYTES_PER_BLOCK,
-        "Q6K tensor {key} byte size mismatch"
-    );
-
-    let mut out = Vec::with_capacity(elem_count);
-    for block in data.chunks_exact(BYTES_PER_BLOCK) {
-        let (ql, rest) = block.split_at(128);
-        let (qh, rest) = rest.split_at(64);
-        let (scales, delta_bytes) = rest.split_at(16);
-        let delta =
-            half::f16::from_bits(u16::from_le_bytes([delta_bytes[0], delta_bytes[1]])).to_f32();
-
-        let mut block_out = [0.0f32; ELEMS_PER_BLOCK];
-        for half_block in 0..2 {
-            let ql_base = half_block * 64;
-            let qh_base = half_block * 32;
-            let scale_base = half_block * 8;
-            let out_base = half_block * 128;
-
-            for l in 0..32 {
-                let scale_pair = l / 16;
-                let qh_value = qh[qh_base + l];
-                let q1 = ((ql[ql_base + l] & 0x0f) | (((qh_value >> 0) & 0x03) << 4)) as i8 - 32;
-                let q2 =
-                    ((ql[ql_base + 32 + l] & 0x0f) | (((qh_value >> 2) & 0x03) << 4)) as i8 - 32;
-                let q3 = ((ql[ql_base + l] >> 4) | (((qh_value >> 4) & 0x03) << 4)) as i8 - 32;
-                let q4 = ((ql[ql_base + 32 + l] >> 4) | (((qh_value >> 6) & 0x03) << 4)) as i8 - 32;
-
-                block_out[out_base + l] =
-                    delta * (scales[scale_base + scale_pair] as i8) as f32 * q1 as f32;
-                block_out[out_base + 32 + l] =
-                    delta * (scales[scale_base + 2 + scale_pair] as i8) as f32 * q2 as f32;
-                block_out[out_base + 64 + l] =
-                    delta * (scales[scale_base + 4 + scale_pair] as i8) as f32 * q3 as f32;
-                block_out[out_base + 96 + l] =
-                    delta * (scales[scale_base + 6 + scale_pair] as i8) as f32 * q4 as f32;
-            }
-        }
-        out.extend(block_out);
     }
     Ok(out)
 }

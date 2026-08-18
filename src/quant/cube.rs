@@ -1,16 +1,19 @@
-use anyhow::{Result, ensure};
+use anyhow::{ensure, Result};
 use burn::tensor::{
-    Int, Shape, Tensor as BurnTensor, TensorData, TensorPrimitive,
     ops::{FloatTensor, IntTensor, IntTensorOps},
+    Int, Shape, Tensor as BurnTensor, TensorData, TensorPrimitive,
 };
 use burn_cubecl::{
-    BoolElement, CubeBackend, CubeRuntime, FloatElement, IntElement, kernel::into_contiguous,
-    tensor::CubeTensor,
+    kernel::into_contiguous, tensor::CubeTensor, BoolElement, CubeBackend, CubeRuntime,
+    FloatElement, IntElement,
 };
-use cubecl::{CubeCount, CubeDim, cube, frontend::FloatBits, prelude::*};
+use cubecl::{cube, frontend::FloatBits, prelude::*, CubeCount, CubeDim};
 use half::f16 as Half;
 
-use super::{Q4_K_BLOCK_BYTES, Q4_K_BLOCK_VALUES, Q8_0_BLOCK_BYTES, Q8_0_BLOCK_VALUES};
+use super::{
+    Q4_K_BLOCK_BYTES, Q4_K_BLOCK_VALUES, Q6_K_BLOCK_BYTES, Q6_K_BLOCK_VALUES, Q8_0_BLOCK_BYTES,
+    Q8_0_BLOCK_VALUES,
+};
 use crate::gguf::GgmlType;
 
 pub trait QuantizedMatmulBackend: burn::tensor::backend::Backend {
@@ -57,6 +60,7 @@ impl<B: QuantizedMatmulBackend> PackedQuantizedWeight<B> {
         let (block_values, block_bytes) = match kind {
             GgmlType::Q4K => (Q4_K_BLOCK_VALUES, Q4_K_BLOCK_BYTES),
             GgmlType::Q8_0 => (Q8_0_BLOCK_VALUES, Q8_0_BLOCK_BYTES),
+            GgmlType::Q6K => (Q6_K_BLOCK_VALUES, Q6_K_BLOCK_BYTES),
             _ => anyhow::bail!("unsupported packed CubeCL matrix type: {kind:?}"),
         };
         ensure!(
@@ -211,6 +215,16 @@ impl<R: CubeRuntime, F: FloatElement, I: IntElement, BT: BoolElement> QuantizedM
                 rows,
                 cols,
             ),
+            GgmlType::Q6K => q6_k_matvec_kernel::launch::<F, R>(
+                &input.client,
+                cube_count,
+                cube_dim,
+                weight.clone().into_tensor_arg(),
+                input.clone().into_tensor_arg(),
+                output.clone().into_tensor_arg(),
+                rows,
+                cols,
+            ),
             _ => unreachable!("packed matrix type was validated during construction"),
         }
         output
@@ -257,6 +271,18 @@ impl<R: CubeRuntime, F: FloatElement, I: IntElement, BT: BoolElement> QuantizedM
                 cols,
             ),
             GgmlType::Q8_0 => q8_0_expert_matmul_kernel::launch::<F, I, R>(
+                &input.client,
+                cube_count,
+                cube_dim,
+                weight.clone().into_tensor_arg(),
+                expert_indices.into_tensor_arg(),
+                input.clone().into_tensor_arg(),
+                output.clone().into_tensor_arg(),
+                experts,
+                rows,
+                cols,
+            ),
+            GgmlType::Q6K => q6_k_expert_matmul_kernel::launch::<F, I, R>(
                 &input.client,
                 cube_count,
                 cube_dim,
@@ -382,6 +408,62 @@ fn q8_0_dot<F: Float>(
 }
 
 #[cube(launch)]
+fn q6_k_matvec_kernel<F: Float>(
+    weight: &Tensor<u8>,
+    input: &Tensor<F>,
+    output: &mut Tensor<F>,
+    #[comptime] rows: usize,
+    #[comptime] cols: usize,
+) {
+    let output_index = ABSOLUTE_POS as usize;
+    if output_index >= output.len() {
+        terminate!();
+    }
+    let row = output_index % rows;
+    let input_offset = output_index / rows * cols;
+    let row_offset = row * cols / Q6_K_BLOCK_VALUES * Q6_K_BLOCK_BYTES;
+    output[output_index] = F::cast_from(q6_k_dot(weight, input, row_offset, input_offset, cols));
+}
+
+#[cube]
+fn q6_k_dot<F: Float>(
+    weight: &Tensor<u8>,
+    input: &Tensor<F>,
+    row_offset: usize,
+    input_offset: usize,
+    #[comptime] cols: usize,
+) -> f32 {
+    let mut sum = 0.0f32;
+    for col in 0..cols {
+        let block = col / Q6_K_BLOCK_VALUES;
+        let within = col % Q6_K_BLOCK_VALUES;
+        let half_block = within / 128;
+        let quarter = within % 128 / 32;
+        let index = within % 32;
+        let block_offset = row_offset + block * Q6_K_BLOCK_BYTES;
+        let ql_index = block_offset + half_block * 64 + index + (quarter % 2) * 32;
+        let low = if quarter < 2 {
+            weight[ql_index] & 0x0f
+        } else {
+            weight[ql_index] >> 4
+        };
+        let qh = weight[block_offset + 128 + half_block * 32 + index];
+        let high = (qh >> u8::cast_from(quarter * 2)) & 0x03;
+        let quant = i32::cast_from(low | (high << 4)) - 32;
+        let scale =
+            i8::reinterpret(weight[block_offset + 192 + half_block * 8 + quarter * 2 + index / 16]);
+        let delta_bits = u16::cast_from(weight[block_offset + 208])
+            | (u16::cast_from(weight[block_offset + 209]) << 8);
+        let delta = f32::cast_from(Half::from_bits(delta_bits));
+        sum += delta
+            * f32::cast_from(scale)
+            * f32::cast_from(quant)
+            * f32::cast_from(input[input_offset + col]);
+    }
+    sum
+}
+
+#[cube(launch)]
 fn q4_k_expert_matmul_kernel<F: Float, I: cubecl::frontend::Int>(
     weight: &Tensor<u8>,
     expert_indices: &Tensor<I>,
@@ -429,6 +511,31 @@ fn q8_0_expert_matmul_kernel<F: Float, I: cubecl::frontend::Int>(
     let row = output_index % rows;
     let row_offset = (expert * rows + row) * cols / Q8_0_BLOCK_VALUES * Q8_0_BLOCK_BYTES;
     output[output_index] = F::cast_from(q8_0_dot(weight, input, row_offset, route * cols, cols));
+}
+
+#[cube(launch)]
+fn q6_k_expert_matmul_kernel<F: Float, I: cubecl::frontend::Int>(
+    weight: &Tensor<u8>,
+    expert_indices: &Tensor<I>,
+    input: &Tensor<F>,
+    output: &mut Tensor<F>,
+    #[comptime] experts: usize,
+    #[comptime] rows: usize,
+    #[comptime] cols: usize,
+) {
+    let output_index = ABSOLUTE_POS as usize;
+    if output_index >= output.len() {
+        terminate!();
+    }
+    let route = output_index / rows;
+    let expert = usize::cast_from(expert_indices[route]);
+    if expert >= experts {
+        output[output_index] = F::new(0.0_f32);
+        terminate!();
+    }
+    let row = output_index % rows;
+    let row_offset = (expert * rows + row) * cols / Q6_K_BLOCK_VALUES * Q6_K_BLOCK_BYTES;
+    output[output_index] = F::cast_from(q6_k_dot(weight, input, row_offset, route * cols, cols));
 }
 
 #[cfg(all(test, feature = "cpu"))]
@@ -553,6 +660,27 @@ mod tests {
             Tolerance::absolute(1e-4),
         );
     }
+
+    #[test]
+    fn cube_cpu_q6_k_matvec_matches_reference() {
+        let mut block = vec![0; Q6_K_BLOCK_BYTES];
+        block[192..208].fill(1);
+        block[208..210].copy_from_slice(&half::f16::from_f32(0.5).to_bits().to_le_bytes());
+        let input = vec![1.0; 256];
+        let expected = super::super::matvec(GgmlType::Q6K, &block, 1, 256, &input).unwrap();
+        let device = Default::default();
+        let weight =
+            PackedQuantizedWeight::<CpuBackend>::new(block, GgmlType::Q6K, 1, 256, &device)
+                .unwrap();
+        let actual = weight
+            .matvec(BurnTensor::from_data(
+                TensorData::new(input, [256]),
+                &device,
+            ))
+            .into_data();
+
+        actual.assert_approx_eq::<f32>(&TensorData::new(expected, [1]), Tolerance::absolute(1e-4));
+    }
 }
 
 #[cfg(all(test, feature = "cuda"))]
@@ -608,5 +736,26 @@ mod cuda_tests {
             &TensorData::new(vec![expected_value], [1, 1]),
             Tolerance::absolute(1.0),
         );
+    }
+
+    #[test]
+    fn cube_cuda_q6_k_matvec_matches_reference() {
+        let mut block = vec![0; Q6_K_BLOCK_BYTES];
+        block[192..208].fill(1);
+        block[208..210].copy_from_slice(&half::f16::from_f32(0.5).to_bits().to_le_bytes());
+        let input = vec![1.0; 256];
+        let expected = super::super::matvec(GgmlType::Q6K, &block, 1, 256, &input).unwrap();
+        let device = Default::default();
+        let weight =
+            PackedQuantizedWeight::<CudaBackend>::new(block, GgmlType::Q6K, 1, 256, &device)
+                .unwrap();
+        let actual = weight
+            .matvec(BurnTensor::from_data(
+                TensorData::new(input, [256]),
+                &device,
+            ))
+            .into_data();
+
+        actual.assert_approx_eq::<f32>(&TensorData::new(expected, [1]), Tolerance::absolute(1.0));
     }
 }

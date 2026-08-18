@@ -1,4 +1,4 @@
-use anyhow::{Context, Result, ensure};
+use anyhow::{ensure, Context, Result};
 
 #[cfg(any(feature = "cpu", feature = "cuda"))]
 use burn::tensor::{Element, Tensor, TensorData};
@@ -318,7 +318,7 @@ impl<B: QuantizedMatmulBackend> GgufLinear<B> {
         let rows = info.shape[0];
         let cols = info.shape[1];
         match info.kind {
-            GgmlType::Q4K | GgmlType::Q8_0 => Ok(Self::Packed(
+            GgmlType::Q4K | GgmlType::Q6K | GgmlType::Q8_0 => Ok(Self::Packed(
                 PackedQuantizedWeight::new(
                     gguf.tensor_data(name)?.to_vec(),
                     info.kind,
@@ -337,7 +337,7 @@ impl<B: QuantizedMatmulBackend> GgufLinear<B> {
                 ))
             }
             kind => anyhow::bail!(
-                "unsupported qwen35moe linear tensor type for {name}: {kind:?}; expected F32, Q4K, or Q8_0"
+                "unsupported qwen35moe linear tensor type for {name}: {kind:?}; expected F32, Q4K, Q6K, or Q8_0"
             ),
         }
     }
@@ -364,7 +364,7 @@ pub fn load_packed_experts<B: QuantizedMatmulBackend>(
         info.shape
     );
     ensure!(
-        matches!(info.kind, GgmlType::Q4K | GgmlType::Q8_0),
+        matches!(info.kind, GgmlType::Q4K | GgmlType::Q6K | GgmlType::Q8_0),
         "unsupported packed expert tensor type for {name}: {:?}",
         info.kind
     );
@@ -548,18 +548,43 @@ mod tests {
                     norm,
                     output,
                 } => {
-                    for name in [
-                        qkv,
-                        gate,
-                        conv1d,
-                        time_step_bias,
-                        decay,
-                        beta,
-                        alpha,
-                        norm,
-                        output,
+                    let conv_dim = 2 * config.linear_num_key_heads * config.linear_head_dim
+                        + config.linear_inner_size;
+                    for (name, shape) in [
+                        (qkv, vec![conv_dim, config.hidden_size]),
+                        (gate, vec![config.linear_inner_size, config.hidden_size]),
+                        (
+                            beta,
+                            vec![config.linear_num_value_heads, config.hidden_size],
+                        ),
+                        (
+                            alpha,
+                            vec![config.linear_num_value_heads, config.hidden_size],
+                        ),
+                        (output, vec![config.hidden_size, config.linear_inner_size]),
                     ] {
-                        gguf.tensor_info(&name).unwrap();
+                        let info = gguf.tensor_info(&name).unwrap();
+                        assert_eq!(info.shape, shape);
+                        assert!(
+                            matches!(
+                                info.kind,
+                                GgmlType::F32 | GgmlType::Q4K | GgmlType::Q6K | GgmlType::Q8_0
+                            ),
+                            "unsupported real tensor kind for {name}: {:?}",
+                            info.kind
+                        );
+                    }
+                    let conv = gguf.tensor_info(&conv1d).unwrap();
+                    assert_eq!(conv.shape, [conv_dim, config.linear_conv_kernel_dim]);
+                    assert_eq!(conv.kind, GgmlType::F32);
+                    for (name, length) in [
+                        (time_step_bias, config.linear_num_value_heads),
+                        (decay, config.linear_num_value_heads),
+                        (norm, config.linear_head_dim),
+                    ] {
+                        let info = gguf.tensor_info(&name).unwrap();
+                        assert_eq!(info.shape, [length]);
+                        assert_eq!(info.kind, GgmlType::F32);
                     }
                 }
                 TokenMixerTensorNames::FullAttention {
