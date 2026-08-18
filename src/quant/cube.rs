@@ -1,7 +1,7 @@
 use anyhow::{Result, ensure};
 use burn::tensor::{
-    Shape, Tensor as BurnTensor, TensorData, TensorPrimitive,
-    ops::{FloatTensor, IntTensorOps},
+    Int, Shape, Tensor as BurnTensor, TensorData, TensorPrimitive,
+    ops::{FloatTensor, IntTensor, IntTensorOps},
 };
 use burn_cubecl::{
     BoolElement, CubeBackend, CubeRuntime, FloatElement, IntElement, kernel::into_contiguous,
@@ -18,11 +18,22 @@ pub trait QuantizedMatmulBackend: burn::tensor::backend::Backend {
 
     fn packed_weight(data: Vec<u8>, device: &Self::Device) -> Self::PackedWeight;
 
-    fn packed_matvec(
+    fn packed_matmul(
         weight: &Self::PackedWeight,
         kind: GgmlType,
         rows: usize,
         cols: usize,
+        output_shape: Shape,
+        input: FloatTensor<Self>,
+    ) -> FloatTensor<Self>;
+
+    fn packed_expert_matmul(
+        weight: &Self::PackedWeight,
+        kind: GgmlType,
+        experts: usize,
+        rows: usize,
+        cols: usize,
+        expert_indices: IntTensor<Self>,
         input: FloatTensor<Self>,
     ) -> FloatTensor<Self>;
 }
@@ -67,11 +78,79 @@ impl<B: QuantizedMatmulBackend> PackedQuantizedWeight<B> {
 
     pub fn matvec(&self, input: BurnTensor<B, 1>) -> BurnTensor<B, 1> {
         assert_eq!(input.dims()[0], self.cols, "matvec input width mismatch");
-        let output = B::packed_matvec(
+        let output = B::packed_matmul(
             &self.primitive,
             self.kind,
             self.rows,
             self.cols,
+            Shape::new([self.rows]),
+            input.into_primitive().tensor(),
+        );
+        BurnTensor::from_primitive(TensorPrimitive::Float(output))
+    }
+
+    pub fn matmul(&self, input: BurnTensor<B, 2>) -> BurnTensor<B, 2> {
+        let [tokens, cols] = input.dims();
+        assert_eq!(cols, self.cols, "matrix input width mismatch");
+        let output = B::packed_matmul(
+            &self.primitive,
+            self.kind,
+            self.rows,
+            self.cols,
+            Shape::new([tokens, self.rows]),
+            input.into_primitive().tensor(),
+        );
+        BurnTensor::from_primitive(TensorPrimitive::Float(output))
+    }
+}
+
+#[derive(Clone)]
+pub struct PackedQuantizedExperts<B: QuantizedMatmulBackend> {
+    primitive: B::PackedWeight,
+    kind: GgmlType,
+    experts: usize,
+    rows: usize,
+    cols: usize,
+}
+
+impl<B: QuantizedMatmulBackend> PackedQuantizedExperts<B> {
+    pub fn new(
+        data: Vec<u8>,
+        kind: GgmlType,
+        experts: usize,
+        rows: usize,
+        cols: usize,
+        device: &B::Device,
+    ) -> Result<Self> {
+        let matrix = PackedQuantizedWeight::<B>::new(data, kind, experts * rows, cols, device)?;
+        Ok(Self {
+            primitive: matrix.primitive,
+            kind,
+            experts,
+            rows,
+            cols,
+        })
+    }
+
+    pub fn matmul(
+        &self,
+        input: BurnTensor<B, 2>,
+        expert_indices: BurnTensor<B, 1, Int>,
+    ) -> BurnTensor<B, 2> {
+        let [routes, cols] = input.dims();
+        assert_eq!(cols, self.cols, "expert input width mismatch");
+        assert_eq!(
+            expert_indices.dims()[0],
+            routes,
+            "expert index count mismatch"
+        );
+        let output = B::packed_expert_matmul(
+            &self.primitive,
+            self.kind,
+            self.experts,
+            self.rows,
+            self.cols,
+            expert_indices.into_primitive(),
             input.into_primitive().tensor(),
         );
         BurnTensor::from_primitive(TensorPrimitive::Float(output))
@@ -88,25 +167,28 @@ impl<R: CubeRuntime, F: FloatElement, I: IntElement, BT: BoolElement> QuantizedM
         Self::int_from_data(TensorData::new(data, [len]), device)
     }
 
-    fn packed_matvec(
+    fn packed_matmul(
         weight: &Self::PackedWeight,
         kind: GgmlType,
         rows: usize,
         cols: usize,
+        output_shape: Shape,
         input: FloatTensor<Self>,
     ) -> FloatTensor<Self> {
         input.assert_is_on_same_device(weight);
         let input = into_contiguous(input);
-        let output_handle = input.client.empty(rows * size_of::<F>());
+        let output_elements = output_shape.num_elements();
+        let output_handle = input.client.empty(output_elements * size_of::<F>());
         let output = CubeTensor::new_contiguous(
             input.client.clone(),
             input.device.clone(),
-            Shape::new([rows]),
+            output_shape,
             output_handle,
             F::dtype(),
         );
         let cube_dim = CubeDim::new_1d(64);
-        let cube_count = CubeCount::Static(rows.div_ceil(cube_dim.x as usize) as u32, 1, 1);
+        let cube_count =
+            CubeCount::Static(output_elements.div_ceil(cube_dim.x as usize) as u32, 1, 1);
 
         match kind {
             GgmlType::Q4K => q4_k_matvec_kernel::launch::<F, R>(
@@ -116,6 +198,7 @@ impl<R: CubeRuntime, F: FloatElement, I: IntElement, BT: BoolElement> QuantizedM
                 weight.clone().into_tensor_arg(),
                 input.clone().into_tensor_arg(),
                 output.clone().into_tensor_arg(),
+                rows,
                 cols,
             ),
             GgmlType::Q8_0 => q8_0_matvec_kernel::launch::<F, R>(
@@ -125,9 +208,67 @@ impl<R: CubeRuntime, F: FloatElement, I: IntElement, BT: BoolElement> QuantizedM
                 weight.clone().into_tensor_arg(),
                 input.clone().into_tensor_arg(),
                 output.clone().into_tensor_arg(),
+                rows,
                 cols,
             ),
             _ => unreachable!("packed matrix type was validated during construction"),
+        }
+        output
+    }
+
+    fn packed_expert_matmul(
+        weight: &Self::PackedWeight,
+        kind: GgmlType,
+        experts: usize,
+        rows: usize,
+        cols: usize,
+        expert_indices: IntTensor<Self>,
+        input: FloatTensor<Self>,
+    ) -> FloatTensor<Self> {
+        input.assert_is_on_same_device(weight);
+        input.assert_is_on_same_device(&expert_indices);
+        let input = into_contiguous(input);
+        let expert_indices = into_contiguous(expert_indices);
+        let routes = input.meta.shape()[0];
+        let output_elements = routes * rows;
+        let output_handle = input.client.empty(output_elements * size_of::<F>());
+        let output = CubeTensor::new_contiguous(
+            input.client.clone(),
+            input.device.clone(),
+            Shape::new([routes, rows]),
+            output_handle,
+            F::dtype(),
+        );
+        let cube_dim = CubeDim::new_1d(64);
+        let cube_count =
+            CubeCount::Static(output_elements.div_ceil(cube_dim.x as usize) as u32, 1, 1);
+
+        match kind {
+            GgmlType::Q4K => q4_k_expert_matmul_kernel::launch::<F, I, R>(
+                &input.client,
+                cube_count,
+                cube_dim,
+                weight.clone().into_tensor_arg(),
+                expert_indices.into_tensor_arg(),
+                input.clone().into_tensor_arg(),
+                output.clone().into_tensor_arg(),
+                experts,
+                rows,
+                cols,
+            ),
+            GgmlType::Q8_0 => q8_0_expert_matmul_kernel::launch::<F, I, R>(
+                &input.client,
+                cube_count,
+                cube_dim,
+                weight.clone().into_tensor_arg(),
+                expert_indices.into_tensor_arg(),
+                input.clone().into_tensor_arg(),
+                output.clone().into_tensor_arg(),
+                experts,
+                rows,
+                cols,
+            ),
+            _ => unreachable!("packed expert type was validated during construction"),
         }
         output
     }
@@ -138,14 +279,28 @@ fn q4_k_matvec_kernel<F: Float>(
     weight: &Tensor<u8>,
     input: &Tensor<F>,
     output: &mut Tensor<F>,
+    #[comptime] rows: usize,
     #[comptime] cols: usize,
 ) {
-    let row = ABSOLUTE_POS as usize;
-    if row >= output.shape(0) {
+    let output_index = ABSOLUTE_POS as usize;
+    if output_index >= output.len() {
         terminate!();
     }
 
+    let row = output_index % rows;
+    let input_offset = output_index / rows * cols;
     let row_offset = row * cols / Q4_K_BLOCK_VALUES * Q4_K_BLOCK_BYTES;
+    output[output_index] = F::cast_from(q4_k_dot(weight, input, row_offset, input_offset, cols));
+}
+
+#[cube]
+fn q4_k_dot<F: Float>(
+    weight: &Tensor<u8>,
+    input: &Tensor<F>,
+    row_offset: usize,
+    input_offset: usize,
+    #[comptime] cols: usize,
+) -> f32 {
     let mut sum = 0.0f32;
     for col in 0..cols {
         let block = col / Q4_K_BLOCK_VALUES;
@@ -180,9 +335,9 @@ fn q4_k_matvec_kernel<F: Float>(
         let quant = if high { packed >> 4 } else { packed & 0x0f };
         let value =
             delta * f32::cast_from(scale) * f32::cast_from(quant) - delta_min * f32::cast_from(min);
-        sum += value * f32::cast_from(input[col]);
+        sum += value * f32::cast_from(input[input_offset + col]);
     }
-    output[row] = F::cast_from(sum);
+    sum
 }
 
 #[cube(launch)]
@@ -190,14 +345,28 @@ fn q8_0_matvec_kernel<F: Float>(
     weight: &Tensor<u8>,
     input: &Tensor<F>,
     output: &mut Tensor<F>,
+    #[comptime] rows: usize,
     #[comptime] cols: usize,
 ) {
-    let row = ABSOLUTE_POS as usize;
-    if row >= output.shape(0) {
+    let output_index = ABSOLUTE_POS as usize;
+    if output_index >= output.len() {
         terminate!();
     }
 
+    let row = output_index % rows;
+    let input_offset = output_index / rows * cols;
     let row_offset = row * cols / Q8_0_BLOCK_VALUES * Q8_0_BLOCK_BYTES;
+    output[output_index] = F::cast_from(q8_0_dot(weight, input, row_offset, input_offset, cols));
+}
+
+#[cube]
+fn q8_0_dot<F: Float>(
+    weight: &Tensor<u8>,
+    input: &Tensor<F>,
+    row_offset: usize,
+    input_offset: usize,
+    #[comptime] cols: usize,
+) -> f32 {
     let mut sum = 0.0f32;
     for col in 0..cols {
         let block = col / Q8_0_BLOCK_VALUES;
@@ -207,9 +376,59 @@ fn q8_0_matvec_kernel<F: Float>(
             u16::cast_from(weight[block_offset]) | (u16::cast_from(weight[block_offset + 1]) << 8);
         let delta = f32::cast_from(Half::from_bits(delta_bits));
         let quant = i8::reinterpret(weight[block_offset + 2 + within]);
-        sum += delta * f32::cast_from(quant) * f32::cast_from(input[col]);
+        sum += delta * f32::cast_from(quant) * f32::cast_from(input[input_offset + col]);
     }
-    output[row] = F::cast_from(sum);
+    sum
+}
+
+#[cube(launch)]
+fn q4_k_expert_matmul_kernel<F: Float, I: cubecl::frontend::Int>(
+    weight: &Tensor<u8>,
+    expert_indices: &Tensor<I>,
+    input: &Tensor<F>,
+    output: &mut Tensor<F>,
+    #[comptime] experts: usize,
+    #[comptime] rows: usize,
+    #[comptime] cols: usize,
+) {
+    let output_index = ABSOLUTE_POS as usize;
+    if output_index >= output.len() {
+        terminate!();
+    }
+    let route = output_index / rows;
+    let expert = usize::cast_from(expert_indices[route]);
+    if expert >= experts {
+        output[output_index] = F::new(0.0_f32);
+        terminate!();
+    }
+    let row = output_index % rows;
+    let row_offset = (expert * rows + row) * cols / Q4_K_BLOCK_VALUES * Q4_K_BLOCK_BYTES;
+    output[output_index] = F::cast_from(q4_k_dot(weight, input, row_offset, route * cols, cols));
+}
+
+#[cube(launch)]
+fn q8_0_expert_matmul_kernel<F: Float, I: cubecl::frontend::Int>(
+    weight: &Tensor<u8>,
+    expert_indices: &Tensor<I>,
+    input: &Tensor<F>,
+    output: &mut Tensor<F>,
+    #[comptime] experts: usize,
+    #[comptime] rows: usize,
+    #[comptime] cols: usize,
+) {
+    let output_index = ABSOLUTE_POS as usize;
+    if output_index >= output.len() {
+        terminate!();
+    }
+    let route = output_index / rows;
+    let expert = usize::cast_from(expert_indices[route]);
+    if expert >= experts {
+        output[output_index] = F::new(0.0_f32);
+        terminate!();
+    }
+    let row = output_index % rows;
+    let row_offset = (expert * rows + row) * cols / Q8_0_BLOCK_VALUES * Q8_0_BLOCK_BYTES;
+    output[output_index] = F::cast_from(q8_0_dot(weight, input, row_offset, route * cols, cols));
 }
 
 #[cfg(all(test, feature = "cpu"))]
@@ -238,6 +457,58 @@ mod tests {
     }
 
     #[test]
+    fn cube_cpu_q8_0_batched_matmul_matches_reference() {
+        let mut block = Vec::with_capacity(Q8_0_BLOCK_BYTES);
+        block.extend(half::f16::from_f32(0.5).to_bits().to_le_bytes());
+        block.extend((0..32).map(|value| (value as i8 - 16) as u8));
+        let mut input = vec![1.0; 32];
+        input.extend(vec![2.0; 32]);
+        let device = Default::default();
+        let weight =
+            PackedQuantizedWeight::<CpuBackend>::new(block, GgmlType::Q8_0, 1, 32, &device)
+                .unwrap();
+        let actual = weight
+            .matmul(BurnTensor::from_data(
+                TensorData::new(input, [2, 32]),
+                &device,
+            ))
+            .into_data();
+
+        actual.assert_approx_eq::<f32>(
+            &TensorData::new(vec![-8.0, -16.0], [2, 1]),
+            Tolerance::absolute(1e-5),
+        );
+    }
+
+    #[test]
+    fn cube_cpu_q8_0_expert_matmul_dispatches_routes() {
+        let mut first = Vec::with_capacity(Q8_0_BLOCK_BYTES);
+        first.extend(half::f16::from_f32(0.5).to_bits().to_le_bytes());
+        first.extend((0..32).map(|value| (value as i8 - 16) as u8));
+        let mut second = Vec::with_capacity(Q8_0_BLOCK_BYTES);
+        second.extend(half::f16::from_f32(1.0).to_bits().to_le_bytes());
+        second.extend(vec![1u8; 32]);
+        let data = [first, second].concat();
+        let mut input = vec![1.0; 32];
+        input.extend(vec![2.0; 32]);
+        let device = Default::default();
+        let experts =
+            PackedQuantizedExperts::<CpuBackend>::new(data, GgmlType::Q8_0, 2, 1, 32, &device)
+                .unwrap();
+        let actual = experts
+            .matmul(
+                BurnTensor::from_data(TensorData::new(input, [2, 32]), &device),
+                BurnTensor::from_data(TensorData::new(vec![1i32, 0], [2]), &device),
+            )
+            .into_data();
+
+        actual.assert_approx_eq::<f32>(
+            &TensorData::new(vec![32.0, -16.0], [2, 1]),
+            Tolerance::absolute(1e-5),
+        );
+    }
+
+    #[test]
     fn cube_cpu_q4_k_matvec_matches_reference() {
         let mut block = vec![0; Q4_K_BLOCK_BYTES];
         block[0..2].copy_from_slice(&half::f16::from_f32(0.5).to_bits().to_le_bytes());
@@ -254,17 +525,33 @@ mod tests {
             .map(|index| index as f32 / 256.0)
             .collect::<Vec<_>>();
         let expected = super::super::matvec(GgmlType::Q4K, &data, 2, 256, &input).unwrap();
+        let expected_expert = expected[0];
         let device = Default::default();
         let weight =
-            PackedQuantizedWeight::<CpuBackend>::new(data, GgmlType::Q4K, 2, 256, &device).unwrap();
+            PackedQuantizedWeight::<CpuBackend>::new(data.clone(), GgmlType::Q4K, 2, 256, &device)
+                .unwrap();
         let actual = weight
             .matvec(BurnTensor::from_data(
-                TensorData::new(input, [256]),
+                TensorData::new(input.clone(), [256]),
                 &device,
             ))
             .into_data();
 
         actual.assert_approx_eq::<f32>(&TensorData::new(expected, [2]), Tolerance::absolute(1e-4));
+
+        let experts =
+            PackedQuantizedExperts::<CpuBackend>::new(data, GgmlType::Q4K, 2, 1, 256, &device)
+                .unwrap();
+        let actual = experts
+            .matmul(
+                BurnTensor::from_data(TensorData::new(input, [1, 256]), &device),
+                BurnTensor::from_data(TensorData::new(vec![1i32], [1]), &device),
+            )
+            .into_data();
+        actual.assert_approx_eq::<f32>(
+            &TensorData::new(vec![expected_expert], [1, 1]),
+            Tolerance::absolute(1e-4),
+        );
     }
 }
 
@@ -289,17 +576,37 @@ mod cuda_tests {
         }
         let input = vec![1.0; 256];
         let expected = super::super::matvec(GgmlType::Q4K, &block, 1, 256, &input).unwrap();
+        let expected_value = expected[0];
         let device = Default::default();
-        let weight =
-            PackedQuantizedWeight::<CudaBackend>::new(block, GgmlType::Q4K, 1, 256, &device)
-                .unwrap();
+        let weight = PackedQuantizedWeight::<CudaBackend>::new(
+            block.clone(),
+            GgmlType::Q4K,
+            1,
+            256,
+            &device,
+        )
+        .unwrap();
         let actual = weight
             .matvec(BurnTensor::from_data(
-                TensorData::new(input, [256]),
+                TensorData::new(input.clone(), [256]),
                 &device,
             ))
             .into_data();
 
         actual.assert_approx_eq::<f32>(&TensorData::new(expected, [1]), Tolerance::absolute(1.0));
+
+        let experts =
+            PackedQuantizedExperts::<CudaBackend>::new(block, GgmlType::Q4K, 1, 1, 256, &device)
+                .unwrap();
+        let actual = experts
+            .matmul(
+                BurnTensor::from_data(TensorData::new(input, [1, 256]), &device),
+                BurnTensor::from_data(TensorData::new(vec![0i32], [1]), &device),
+            )
+            .into_data();
+        actual.assert_approx_eq::<f32>(
+            &TensorData::new(vec![expected_value], [1, 1]),
+            Tolerance::absolute(1.0),
+        );
     }
 }
