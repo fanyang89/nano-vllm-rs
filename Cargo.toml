@@ -5,17 +5,19 @@ edition = "2024"
 
 [features]
 default = ["cpu"]
-cpu = ["burn-dispatch/ndarray", "dep:burn-ndarray"]
-cuda = ["burn-dispatch/cuda", "dep:burn-cuda", "dep:cudarc"]
+cpu = ["burn-dispatch/ndarray", "dep:burn-cpu", "dep:burn-cubecl", "dep:cubecl"]
+cuda = ["burn-dispatch/cuda", "dep:burn-cuda", "dep:burn-cubecl", "dep:cubecl", "dep:cudarc"]
 rocm = ["burn-dispatch/rocm", "dep:burn-rocm"]
 
 [dependencies]
 anyhow = "1"
 burn = { version = "0.21.0", default-features = false, features = ["std"] }
+burn-cpu = { version = "0.21.0", default-features = false, optional = true }
+burn-cubecl = { version = "0.21.0", default-features = false, features = ["std"], optional = true }
 burn-dispatch = { version = "0.21.0", default-features = false, features = ["std"] }
 burn-cuda = { version = "0.21.0", default-features = false, optional = true }
-burn-ndarray = { version = "0.21.0", default-features = false, optional = true }
 burn-rocm = { version = "0.21.0", default-features = false, optional = true }
+cubecl = { version = "0.10.0", default-features = false, features = ["std"], optional = true }
 clap = { version = "4", features = ["derive"] }
 cudarc = { version = "0.19.9", default-features = false, features = ["std", "runtime", "fallback-dynamic-loading", "cuda-version-from-build-system", "fallback-latest"], optional = true }
 half = "2"

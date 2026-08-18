@@ -110,7 +110,7 @@ impl LLMEngine {
             #[cfg(feature = "cpu")]
             RuntimeDevice::Cpu => Ok(Self::Cpu(LLMEngineImpl::<CpuBackend>::new(
                 model_path,
-                burn_ndarray::NdArrayDevice::Cpu,
+                burn_cpu::CpuDevice::default(),
             )?)),
             #[cfg(not(feature = "cpu"))]
             RuntimeDevice::Cpu => {

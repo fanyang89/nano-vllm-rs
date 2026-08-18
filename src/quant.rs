@@ -1,6 +1,9 @@
-use anyhow::{bail, ensure, Result};
+use anyhow::{Result, bail, ensure};
 
 use crate::gguf::GgmlType;
+
+#[cfg(any(feature = "cpu", feature = "cuda"))]
+pub mod cube;
 
 pub const Q4_K_BLOCK_VALUES: usize = 256;
 pub const Q4_K_BLOCK_BYTES: usize = 2 + 2 + 12 + 128;
