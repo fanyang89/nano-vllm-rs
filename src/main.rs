@@ -5,14 +5,14 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 use std::time::Instant;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use nano_vllm_rs::chat::{
-    ChatFormat, ChatMessage, ChatRole, render_chat_prompt, strip_think_blocks,
+    render_chat_prompt, strip_think_blocks, ChatFormat, ChatMessage, ChatRole,
 };
 use nano_vllm_rs::config::ModelConfig;
 use nano_vllm_rs::{GenerationStats, LLMEngine, ProgressConfig, RuntimeDevice, SamplingParams};
-use rand::{Rng, SeedableRng, rngs::StdRng};
+use rand::{rngs::StdRng, RngExt, SeedableRng};
 use serde::Serialize;
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq, ValueEnum)]

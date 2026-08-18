@@ -1,6 +1,6 @@
-use anyhow::{Context, Result, ensure};
-use burn::tensor::{DType, Tensor, backend::Backend};
-use rand::Rng;
+use anyhow::{ensure, Context, Result};
+use burn::tensor::{backend::Backend, DType, Tensor};
+use rand::RngExt;
 
 /// Temperature-based token sampling using the Gumbel-max trick.
 pub fn sample<B: Backend<IntElem = i32>>(
