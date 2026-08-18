@@ -38,16 +38,26 @@ pub struct BlockManager {
     hash_to_block_id: HashMap<u64, usize>,
     free_block_ids: VecDeque<usize>,
     used_block_ids: HashSet<usize>,
+    enable_prefix_cache: bool,
 }
 
 impl BlockManager {
     pub fn new(num_blocks: usize, block_size: usize) -> Self {
+        Self::with_prefix_cache(num_blocks, block_size, true)
+    }
+
+    pub fn with_prefix_cache(
+        num_blocks: usize,
+        block_size: usize,
+        enable_prefix_cache: bool,
+    ) -> Self {
         Self {
             block_size,
             blocks: (0..num_blocks).map(Block::new).collect(),
             hash_to_block_id: HashMap::new(),
             free_block_ids: (0..num_blocks).collect(),
             used_block_ids: HashSet::new(),
+            enable_prefix_cache,
         }
     }
 
@@ -91,7 +101,7 @@ impl BlockManager {
 
         for i in 0..seq.num_blocks() {
             let token_ids = seq.block(i).to_vec();
-            let h = if token_ids.len() == self.block_size {
+            let h = if self.enable_prefix_cache && token_ids.len() == self.block_size {
                 Some(Self::compute_hash(&token_ids, prefix_hash))
             } else {
                 None
@@ -222,6 +232,20 @@ mod tests {
         assert_eq!(seq2.num_cached_tokens, 4); // first block is cached
                                                // seq2's first block should be the same as seq1's
         assert_eq!(seq1.block_table[0], seq2.block_table[0]);
+    }
+
+    #[test]
+    fn test_prefix_cache_can_be_disabled() {
+        let block_size = 4;
+        let mut bm = BlockManager::with_prefix_cache(8, block_size, false);
+        let mut seq1 = make_seq(vec![1, 2, 3, 4, 5], block_size);
+        let mut seq2 = make_seq(vec![1, 2, 3, 4, 6], block_size);
+
+        bm.allocate(&mut seq1);
+        bm.allocate(&mut seq2);
+
+        assert_eq!(seq2.num_cached_tokens, 0);
+        assert_ne!(seq1.block_table[0], seq2.block_table[0]);
     }
 
     #[test]

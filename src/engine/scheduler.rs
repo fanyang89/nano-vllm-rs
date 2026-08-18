@@ -20,7 +20,11 @@ impl Scheduler {
             max_num_seqs: config.max_num_seqs,
             max_num_batched_tokens: config.max_num_batched_tokens,
             eos_token_id: config.eos_token_id,
-            block_manager: BlockManager::new(config.num_kvcache_blocks, config.kvcache_block_size),
+            block_manager: BlockManager::with_prefix_cache(
+                config.num_kvcache_blocks,
+                config.kvcache_block_size,
+                config.enable_prefix_cache,
+            ),
             waiting: VecDeque::new(),
             running: VecDeque::new(),
             sequences: HashMap::new(),
@@ -196,6 +200,7 @@ mod tests {
             kvcache_block_size: block_size,
             num_kvcache_blocks: num_blocks,
             eos_token_id: 0,
+            enable_prefix_cache: true,
         }
     }
 

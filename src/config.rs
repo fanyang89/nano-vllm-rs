@@ -1,4 +1,4 @@
-use anyhow::{Context, Result, ensure};
+use anyhow::{ensure, Context, Result};
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
 
@@ -64,14 +64,10 @@ impl ModelConfig {
             .unwrap_or("qwen3")
             .to_string();
         ensure!(
-            arch == "qwen3",
-            "unsupported GGUF architecture {arch}; only qwen3 is supported"
+            matches!(arch.as_str(), "qwen3" | "qwen35moe"),
+            "unsupported GGUF architecture {arch}; supported architectures are qwen3 and qwen35moe"
         );
-        let prefix = if gguf.metadata_contains("qwen3.context_length") {
-            "qwen3".to_string()
-        } else {
-            arch.clone()
-        };
+        let prefix = arch.clone();
 
         let get = |suffix: &str| -> Result<usize> {
             gguf.metadata_usize_any(&[&format!("{prefix}.{suffix}")])
@@ -86,15 +82,31 @@ impl ModelConfig {
             &format!("{prefix}.attention.value_length"),
         ]);
 
+        let total_layers = get("block_count")?;
+        let num_mtp_layers = if arch == "qwen35moe" {
+            gguf.metadata_usize_any(&[&format!("{prefix}.nextn_predict_layers")])
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        ensure!(
+            num_mtp_layers < total_layers,
+            "invalid GGUF MTP layer count"
+        );
+
         Ok(Self {
-            model_type: Some(arch),
+            model_type: Some(arch.clone()),
             vocab_size,
             hidden_size: get("embedding_length")?,
-            num_hidden_layers: get("block_count")?,
+            num_hidden_layers: total_layers - num_mtp_layers,
             num_attention_heads: get("attention.head_count")?,
             num_key_value_heads: get("attention.head_count_kv")?,
             head_dim,
-            intermediate_size: get("feed_forward_length")?,
+            intermediate_size: if arch == "qwen35moe" {
+                get("expert_feed_forward_length")?
+            } else {
+                get("feed_forward_length")?
+            },
             max_position_embeddings: get("context_length")?,
             rms_norm_eps: gguf
                 .metadata_f64(&format!("{prefix}.attention.layer_norm_rms_epsilon"))
@@ -126,6 +138,7 @@ pub struct EngineConfig {
     pub kvcache_block_size: usize,
     pub num_kvcache_blocks: usize,
     pub eos_token_id: u32,
+    pub enable_prefix_cache: bool,
 }
 
 impl EngineConfig {
@@ -149,6 +162,7 @@ impl EngineConfig {
             kvcache_block_size: env_usize("NANO_VLLM_KVCACHE_BLOCK_SIZE", 256)?,
             num_kvcache_blocks: 0, // computed later by model_runner
             eos_token_id: 0,       // set after tokenizer load
+            enable_prefix_cache: model_config.model_type.as_deref() != Some("qwen35moe"),
         };
 
         ensure!(
@@ -194,5 +208,25 @@ fn env_f64(name: &str, default: f64) -> Result<f64> {
             .map_err(|err| anyhow::anyhow!("invalid {name}={value:?}: {err}")),
         Err(std::env::VarError::NotPresent) => Ok(default),
         Err(err) => Err(anyhow::anyhow!("invalid {name}: {err}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires NANO_VLLM_TEST_GGUF to point to a qwen35moe GGUF"]
+    fn parses_real_qwen35moe_engine_config() {
+        let path = PathBuf::from(
+            std::env::var("NANO_VLLM_TEST_GGUF").expect("NANO_VLLM_TEST_GGUF is not set"),
+        );
+        let model = ModelConfig::from_dir(&path).unwrap();
+        let engine = EngineConfig::new(path, &model).unwrap();
+
+        assert_eq!(model.model_type.as_deref(), Some("qwen35moe"));
+        assert_eq!(model.num_hidden_layers, 40);
+        assert_eq!(model.head_dim(), 256);
+        assert!(!engine.enable_prefix_cache);
     }
 }
