@@ -122,6 +122,49 @@ impl<B: QuantizedMatmulBackend<IntElem = i32> + GatedDeltaBackend> DecoderLayer<
             _ => anyhow::bail!("decoder layer cache type mismatch"),
         };
         let residual = hidden + mixed;
+        Ok((self.forward_moe(residual)?, cache))
+    }
+
+    pub fn forward_prefill(
+        &self,
+        hidden: Tensor<B, 2>,
+        positions: &Tensor<B, 1, Int>,
+        cache: LayerCache<B>,
+        context: &AttentionContext<B>,
+    ) -> Result<(Tensor<B, 2>, LayerCache<B>)> {
+        ensure!(context.is_prefill, "prefill context is required");
+        let [tokens, hidden_size] = hidden.dims();
+        ensure!(
+            hidden_size == self.hidden_size,
+            "decoder hidden width mismatch"
+        );
+        ensure!(
+            positions.dims() == [tokens],
+            "decoder position shape mismatch"
+        );
+
+        let normed = rms_norm(hidden.clone(), self.input_norm.clone(), self.rms_norm_eps);
+        let (mixed, cache) = match (&self.token_mixer, cache) {
+            (TokenMixer::GatedDeltaNet(layer), LayerCache::GatedDeltaNet(cache)) => {
+                ensure!(
+                    context.kv_slot_indices.is_none(),
+                    "prefix-cache prefill is not supported for Gated DeltaNet layers"
+                );
+                let (output, cache) =
+                    layer.forward_prefill(normed, &context.cu_seqlens_q_host, cache)?;
+                (output, LayerCache::GatedDeltaNet(cache))
+            }
+            (TokenMixer::FullAttention(layer), LayerCache::FullAttention(mut cache)) => {
+                let output = layer.forward(normed, positions, &mut cache, context)?;
+                (output, LayerCache::FullAttention(cache))
+            }
+            _ => anyhow::bail!("decoder layer cache type mismatch"),
+        };
+        let residual = hidden + mixed;
+        Ok((self.forward_moe(residual)?, cache))
+    }
+
+    fn forward_moe(&self, residual: Tensor<B, 2>) -> Result<Tensor<B, 2>> {
         let moe_input = rms_norm(
             residual.clone(),
             self.post_attention_norm.clone(),
@@ -129,7 +172,7 @@ impl<B: QuantizedMatmulBackend<IntElem = i32> + GatedDeltaBackend> DecoderLayer<
         );
         let moe_output = self.moe.forward(to_cpu(moe_input)?)?;
         let moe_output = from_cpu(moe_output, &residual.device())?;
-        Ok((residual + moe_output, cache))
+        Ok(residual + moe_output)
     }
 }
 
@@ -220,6 +263,29 @@ mod tests {
         }
     }
 
+    fn prefill_context<B: burn::tensor::backend::Backend<IntElem = i32>>(
+        device: &B::Device,
+    ) -> AttentionContext<B> {
+        let cumulative = Tensor::<B, 1, Int>::from_data(TensorData::new(vec![0, 2], [2]), device);
+        AttentionContext {
+            is_prefill: true,
+            seq_ids: vec![0],
+            cu_seqlens_q: cumulative.clone(),
+            cu_seqlens_q_host: vec![0, 2],
+            cu_seqlens_k: cumulative,
+            cu_seqlens_k_host: vec![0, 2],
+            max_seqlen_q: 2,
+            max_seqlen_k: 2,
+            slot_mapping: Tensor::<B, 1, Int>::from_data(TensorData::new(vec![0, 1], [2]), device),
+            slot_mapping_host: vec![0, 1],
+            context_lens: None,
+            context_lens_host: None,
+            last_block_ids: None,
+            last_block_lens: None,
+            kv_slot_indices: None,
+        }
+    }
+
     fn run_real_layer<B>()
     where
         B: QuantizedMatmulBackend<IntElem = i32> + GatedDeltaBackend,
@@ -238,6 +304,15 @@ mod tests {
             .unwrap();
 
         assert_eq!(output.dims(), [1, config.hidden_size]);
+        let _ = output.into_data();
+
+        let hidden = Tensor::<B, 2>::zeros([2, config.hidden_size], &device);
+        let positions = Tensor::<B, 1, Int>::from_data(TensorData::new(vec![0, 1], [2]), &device);
+        let cache = LayerCache::new(config.layer_kind(0), 1, 1, 16, &config, &device);
+        let (output, _) = layer
+            .forward_prefill(hidden, &positions, cache, &prefill_context::<B>(&device))
+            .unwrap();
+        assert_eq!(output.dims(), [2, config.hidden_size]);
         let _ = output.into_data();
     }
 

@@ -54,6 +54,7 @@ pub struct GatedDeltaNet<B: QuantizedMatmulBackend + GatedDeltaBackend> {
     num_value_heads: usize,
     head_dim: usize,
     conv_dim: usize,
+    hidden_size: usize,
     rms_norm_eps: f64,
 }
 
@@ -129,6 +130,7 @@ impl<B: QuantizedMatmulBackend + GatedDeltaBackend> GatedDeltaNet<B> {
             num_value_heads: config.linear_num_value_heads,
             head_dim: config.linear_head_dim,
             conv_dim,
+            hidden_size: config.hidden_size,
             rms_norm_eps: config.rms_norm_eps,
         })
     }
@@ -210,6 +212,73 @@ impl<B: QuantizedMatmulBackend + GatedDeltaBackend> GatedDeltaNet<B> {
             "Gated DeltaNet output shape mismatch"
         );
         Ok((output, GatedDeltaCache { conv, recurrent }))
+    }
+
+    pub fn forward_prefill(
+        &self,
+        hidden: Tensor<B, 2>,
+        cumulative_lengths: &[i32],
+        cache: GatedDeltaCache<B>,
+    ) -> Result<(Tensor<B, 2>, GatedDeltaCache<B>)> {
+        let [tokens, _] = hidden.dims();
+        ensure!(
+            cumulative_lengths.len() >= 2 && cumulative_lengths[0] == 0,
+            "Gated DeltaNet prefill requires cumulative sequence lengths starting at zero"
+        );
+        ensure!(
+            cumulative_lengths.last().copied() == Some(tokens as i32),
+            "Gated DeltaNet cumulative sequence lengths do not cover all tokens"
+        );
+        ensure!(
+            cumulative_lengths.windows(2).all(|pair| pair[0] < pair[1]),
+            "Gated DeltaNet prefill sequences must be non-empty"
+        );
+        let batch_size = cumulative_lengths.len() - 1;
+        let [cache_batch, conv_dim, conv_kernel] = cache.conv.dims();
+        let [recurrent_batch, value_heads, key_dim, value_dim] = cache.recurrent.dims();
+        ensure!(
+            cache_batch == batch_size && recurrent_batch == batch_size,
+            "Gated DeltaNet prefill cache batch mismatch"
+        );
+
+        let mut outputs = Vec::with_capacity(tokens);
+        let mut conv_states = Vec::with_capacity(batch_size);
+        let mut recurrent_states = Vec::with_capacity(batch_size);
+        for sequence in 0..batch_size {
+            let start = cumulative_lengths[sequence] as usize;
+            let end = cumulative_lengths[sequence + 1] as usize;
+            let mut sequence_cache = GatedDeltaCache {
+                conv: cache.conv.clone().slice([
+                    sequence..sequence + 1,
+                    0..conv_dim,
+                    0..conv_kernel,
+                ]),
+                recurrent: cache.recurrent.clone().slice([
+                    sequence..sequence + 1,
+                    0..value_heads,
+                    0..key_dim,
+                    0..value_dim,
+                ]),
+            };
+            for token in start..end {
+                let token_hidden = hidden
+                    .clone()
+                    .slice([token..token + 1, 0..self.hidden_size]);
+                let (output, next_cache) = self.forward_decode(token_hidden, sequence_cache)?;
+                outputs.push(output);
+                sequence_cache = next_cache;
+            }
+            conv_states.push(sequence_cache.conv);
+            recurrent_states.push(sequence_cache.recurrent);
+        }
+
+        Ok((
+            Tensor::cat(outputs, 0),
+            GatedDeltaCache {
+                conv: Tensor::cat(conv_states, 0),
+                recurrent: Tensor::cat(recurrent_states, 0),
+            },
+        ))
     }
 }
 
