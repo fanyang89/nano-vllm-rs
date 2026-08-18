@@ -1,4 +1,4 @@
-use anyhow::{ensure, Context, Result};
+use anyhow::{Context, Result, ensure};
 
 #[cfg(any(feature = "cpu", feature = "cuda"))]
 use burn::tensor::{Element, Tensor, TensorData};
@@ -10,12 +10,14 @@ use crate::gguf::GgufFile;
 use crate::quant::cube::{PackedQuantizedExperts, PackedQuantizedWeight, QuantizedMatmulBackend};
 
 #[cfg(any(feature = "cpu", feature = "cuda"))]
+pub mod causal_lm;
+#[cfg(any(feature = "cpu", feature = "cuda"))]
+pub mod decoder;
+#[cfg(any(feature = "cpu", feature = "cuda"))]
 pub mod full_attention;
 pub mod gated_delta;
 #[cfg(any(feature = "cpu", feature = "cuda"))]
 pub mod moe;
-#[cfg(any(feature = "cpu", feature = "cuda"))]
-pub mod decoder;
 
 const ARCHITECTURE: &str = "qwen35moe";
 
@@ -358,6 +360,13 @@ impl<B: QuantizedMatmulBackend> GgufLinear<B> {
             Self::Packed(weight) => weight.matmul(input),
         }
     }
+
+    pub fn embedding(&self, indices: Tensor<B, 1, burn::tensor::Int>) -> Tensor<B, 2> {
+        match self {
+            Self::Dense(weight) => weight.clone().select(0, indices),
+            Self::Packed(weight) => weight.embedding(indices),
+        }
+    }
 }
 
 #[cfg(any(feature = "cpu", feature = "cuda"))]
@@ -512,6 +521,25 @@ mod tests {
                 .count(),
             10
         );
+
+        let token_embedding = gguf.tensor_info("token_embd.weight").unwrap();
+        assert_eq!(
+            token_embedding.shape,
+            [config.vocab_size, config.hidden_size]
+        );
+        assert!(matches!(
+            token_embedding.kind,
+            GgmlType::F32 | GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K | GgmlType::Q8_0
+        ));
+        let output_norm = gguf.tensor_info("output_norm.weight").unwrap();
+        assert_eq!(output_norm.shape, [config.hidden_size]);
+        assert_eq!(output_norm.kind, GgmlType::F32);
+        let output = gguf.tensor_info("output.weight").unwrap();
+        assert_eq!(output.shape, [config.vocab_size, config.hidden_size]);
+        assert!(matches!(
+            output.kind,
+            GgmlType::F32 | GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K | GgmlType::Q8_0
+        ));
 
         for layer in 0..config.num_hidden_layers {
             let names = LayerTensorNames::new(layer, config.layer_kind(layer));
