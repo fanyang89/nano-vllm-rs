@@ -9,6 +9,8 @@ use crate::gguf::GgufFile;
 #[cfg(any(feature = "cpu", feature = "cuda"))]
 use crate::quant::cube::{PackedQuantizedExperts, PackedQuantizedWeight, QuantizedMatmulBackend};
 
+pub mod gated_delta;
+
 const ARCHITECTURE: &str = "qwen35moe";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
