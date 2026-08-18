@@ -516,36 +516,12 @@ fn qwen35_memory_components<B: Backend>(
 ) -> Result<(u128, u128, u128)> {
     let gguf = crate::gguf::GgufFile::open(&engine_config.model_path)?;
     let config = crate::model::qwen35moe::Qwen35MoeConfig::from_gguf(&gguf)?;
-    let cache_capacity = crate::model::qwen35moe::expert_cache_capacity(&config)?;
     let device_weights = gguf
         .tensors()
         .values()
         .filter(|tensor| !tensor.name.ends_with("_exps.weight"))
         .map(|tensor| tensor.byte_len.div_ceil(4) as u128 * 4)
         .sum::<u128>();
-    let mut cache_by_layer = vec![0u128; config.num_hidden_layers];
-    for tensor in gguf
-        .tensors()
-        .values()
-        .filter(|tensor| tensor.name.ends_with("_exps.weight"))
-    {
-        let Some(layer) = tensor
-            .name
-            .strip_prefix("blk.")
-            .and_then(|name| name.split('.').next())
-            .and_then(|layer| layer.parse::<usize>().ok())
-        else {
-            continue;
-        };
-        if layer < config.num_hidden_layers {
-            cache_by_layer[layer] +=
-                (tensor.byte_len / config.num_experts * cache_capacity) as u128;
-        }
-    }
-    let expert_cache = cache_by_layer.iter().sum::<u128>();
-    // Rebuilding a compact set briefly keeps the previous set alive on one layer.
-    let cache_replacement = cache_by_layer.iter().copied().max().unwrap_or(0);
-    let device_weights = device_weights + expert_cache + cache_replacement;
 
     let num_gdn_layers = config
         .layer_kinds
@@ -762,33 +738,29 @@ fn log_engine_config<B: Backend + BackendMemoryKind>(
     model_config: &ModelConfig,
 ) {
     if B::IS_CUDA {
-        let (model_weights, required, expert_cache_slots) =
+        let (model_weights, required, routed_experts) =
             if model_config.model_type.as_deref() == Some("qwen35moe") {
                 let weights = qwen35_memory_components::<B>(engine_config)
                     .map(|components| components.0)
                     .unwrap_or(0);
                 let required = qwen35_required_bytes::<B>(engine_config).unwrap_or(0);
-                let slots = crate::gguf::GgufFile::open(&engine_config.model_path)
-                    .and_then(|gguf| crate::model::qwen35moe::Qwen35MoeConfig::from_gguf(&gguf))
-                    .and_then(|config| crate::model::qwen35moe::expert_cache_capacity(&config))
-                    .unwrap_or(0);
-                (weights, required, slots)
+                (weights, required, "cpu")
             } else {
                 let weights = estimate_model_weight_bytes::<B>(model_config);
                 (
                     weights,
                     weights + estimate_kv_cache_bytes::<B>(engine_config, model_config),
-                    0,
+                    "device",
                 )
             };
         eprintln!(
-            "Engine config: backend=cuda, max_num_seqs={}, max_model_len={}, max_num_batched_tokens={}, kv_block_size={}, kv_blocks={}, expert_cache_slots={}, estimated_model_weights={}, estimated_total_model_memory={}, gpu_memory_utilization={:.2}",
+            "Engine config: backend=cuda, max_num_seqs={}, max_model_len={}, max_num_batched_tokens={}, kv_block_size={}, kv_blocks={}, routed_experts={}, estimated_model_weights={}, estimated_total_model_memory={}, gpu_memory_utilization={:.2}",
             engine_config.max_num_seqs,
             engine_config.max_model_len,
             engine_config.max_num_batched_tokens,
             engine_config.kvcache_block_size,
             planned_kv_blocks(engine_config),
-            expert_cache_slots,
+            routed_experts,
             format_gib(model_weights),
             format_gib(required),
             engine_config.gpu_memory_utilization,

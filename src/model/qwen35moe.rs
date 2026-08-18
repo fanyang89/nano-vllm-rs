@@ -7,7 +7,7 @@ use burn::tensor::{Element, Tensor, TensorData};
 use crate::gguf::GgmlType;
 use crate::gguf::GgufFile;
 #[cfg(any(feature = "cpu", feature = "cuda"))]
-use crate::quant::cube::{PackedQuantizedExperts, PackedQuantizedWeight, QuantizedMatmulBackend};
+use crate::quant::cube::{PackedQuantizedWeight, QuantizedMatmulBackend};
 
 #[cfg(any(feature = "cpu", feature = "cuda"))]
 pub mod causal_lm;
@@ -16,6 +16,7 @@ pub mod decoder;
 #[cfg(any(feature = "cpu", feature = "cuda"))]
 pub mod full_attention;
 pub mod gated_delta;
+#[cfg(any(feature = "cpu", feature = "cuda"))]
 pub(crate) mod host_moe;
 #[cfg(any(feature = "cpu", feature = "cuda"))]
 pub mod moe;
@@ -164,19 +165,6 @@ impl Qwen35MoeConfig {
         );
         Ok(())
     }
-}
-
-#[cfg(any(feature = "cpu", feature = "cuda"))]
-pub fn expert_cache_capacity(config: &Qwen35MoeConfig) -> Result<usize> {
-    let requested = match std::env::var("NANO_VLLM_EXPERT_CACHE_SLOTS") {
-        Ok(value) => value.parse::<usize>().with_context(|| {
-            format!("invalid NANO_VLLM_EXPERT_CACHE_SLOTS={value:?}; expected a positive integer")
-        })?,
-        Err(std::env::VarError::NotPresent) => config.num_experts_per_token,
-        Err(err) => anyhow::bail!("invalid NANO_VLLM_EXPERT_CACHE_SLOTS: {err}"),
-    };
-    ensure!(requested > 0, "expert cache must contain at least one slot");
-    Ok(requested.min(config.num_experts))
 }
 
 fn resolve_layer_kinds(
@@ -383,39 +371,6 @@ impl<B: QuantizedMatmulBackend> GgufLinear<B> {
             Self::Packed(weight) => weight.embedding(indices),
         }
     }
-}
-
-#[cfg(any(feature = "cpu", feature = "cuda"))]
-pub fn load_packed_experts<B: QuantizedMatmulBackend>(
-    gguf: &GgufFile,
-    name: &str,
-    expected_shape: [usize; 3],
-    device: &B::Device,
-) -> Result<PackedQuantizedExperts<B>> {
-    let info = gguf.tensor_info(name)?;
-    ensure!(
-        info.shape == expected_shape,
-        "GGUF expert tensor {name} shape mismatch: expected {expected_shape:?}, found {:?}",
-        info.shape
-    );
-    ensure!(
-        matches!(
-            info.kind,
-            GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K | GgmlType::Q8_0
-        ),
-        "unsupported packed expert tensor type for {name}: {:?}",
-        info.kind
-    );
-    let [experts, rows, cols] = expected_shape;
-    PackedQuantizedExperts::new(
-        gguf.tensor_data(name)?.to_vec(),
-        info.kind,
-        experts,
-        rows,
-        cols,
-        device,
-    )
-    .with_context(|| format!("failed to load packed GGUF expert tensor {name}"))
 }
 
 #[cfg(any(feature = "cpu", feature = "cuda"))]

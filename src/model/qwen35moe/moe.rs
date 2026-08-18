@@ -6,6 +6,7 @@ use crate::gguf::{GgmlType, GgufFile};
 use crate::model::qwen35moe::host_moe::HostRoutedExpertExecutor;
 use crate::model::qwen35moe::{GgufLinear, MoeTensorNames, Qwen35MoeConfig, f32_data};
 use crate::quant::cube::{PackedQuantizedWeight, QuantizedMatmulBackend};
+use crate::utils::profiler::Scope;
 
 pub struct Moe<B: QuantizedMatmulBackend<IntElem = i32>> {
     router: GgufLinear<B>,
@@ -63,27 +64,35 @@ impl<B: QuantizedMatmulBackend<IntElem = i32>> Moe<B> {
         let [tokens, hidden_size] = input.dims();
         ensure!(hidden_size == self.hidden_size, "MoE input width mismatch");
         let router_logits = self.router.forward(input.clone());
-        let data = Transaction::<B>::default()
-            .register(input.clone())
-            .register(router_logits)
-            .try_execute()?;
+        let data = {
+            let _scope = Scope::new("moe_host_transfer");
+            Transaction::<B>::default()
+                .register(input.clone())
+                .register(router_logits)
+                .try_execute()?
+        };
         let [input_data, router_data]: [TensorData; 2] =
             data.try_into().map_err(|data: Vec<TensorData>| {
                 anyhow::anyhow!("expected 2 MoE tensors, got {}", data.len())
             })?;
         let host_input = input_data.convert::<f32>().into_vec::<f32>()?;
         let router_logits = router_data.convert::<f32>().into_vec::<f32>()?;
-        let (expert_indices, route_weights) =
-            top_k_routes(&router_logits, tokens, self.num_experts, self.top_k);
+        let (expert_indices, route_weights) = {
+            let _scope = Scope::new("moe_host_routing");
+            top_k_routes(&router_logits, tokens, self.num_experts, self.top_k)
+        };
         let device = input.device();
         let native_dtype = <B::FloatElem as Element>::dtype();
         let mut routed_output = vec![0.0; tokens * self.hidden_size];
-        self.routed_experts.execute(
-            &host_input,
-            &expert_indices,
-            &route_weights,
-            &mut routed_output,
-        )?;
+        {
+            let _scope = Scope::new("moe_host_experts");
+            self.routed_experts.execute(
+                &host_input,
+                &expert_indices,
+                &route_weights,
+                &mut routed_output,
+            )?;
+        }
         let routed_sum = Tensor::<B, 2>::from_data(
             TensorData::new(routed_output, [tokens, self.hidden_size]),
             &device,

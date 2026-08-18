@@ -91,6 +91,7 @@ impl HostRoutedExpertExecutor {
         names: &MoeTensorNames,
         config: &Qwen35MoeConfig,
     ) -> Result<Self> {
+        host_moe_pool()?;
         let split_shape = [
             config.num_experts,
             config.expert_intermediate_size,
@@ -368,33 +369,38 @@ fn execute_slices(
             .try_for_each(|(values, packed)| quantize_q8_k_into(values, packed))
     })?;
 
-    let mut assignments_by_token = vec![Vec::with_capacity(top_k); tokens];
-    for (index, assignment) in assignments.iter().enumerate() {
-        assignments_by_token[assignment.token].push(index);
+    output.fill(0.0);
+    const ROUTE_CHUNK: usize = 256;
+    for assignment_start in (0..assignments.len()).step_by(ROUTE_CHUNK) {
+        let assignment_end = (assignment_start + ROUTE_CHUNK).min(assignments.len());
+        let assignment_chunk = &assignments[assignment_start..assignment_end];
+        let mut route_output = vec![0.0; assignment_chunk.len() * hidden_size];
+        pool.install(|| {
+            route_output
+                .par_iter_mut()
+                .enumerate()
+                .for_each(|(index, value)| {
+                    let local_assignment = index / hidden_size;
+                    let row = index % hidden_size;
+                    let assignment_index = assignment_start + local_assignment;
+                    let assignment = &assignments[assignment_index];
+                    let input = &quantized_intermediate[assignment_index * intermediate_q8_bytes
+                        ..(assignment_index + 1) * intermediate_q8_bytes];
+                    *value =
+                        dot_qk_q8_k_unchecked(down.kind, down.row(assignment.expert, row), input);
+                });
+        });
+        for (assignment, routed) in assignment_chunk
+            .iter()
+            .zip(route_output.chunks_exact(hidden_size))
+        {
+            let token_output =
+                &mut output[assignment.token * hidden_size..(assignment.token + 1) * hidden_size];
+            for (output, routed) in token_output.iter_mut().zip(routed) {
+                *output += assignment.weight * routed;
+            }
+        }
     }
-    pool.install(|| {
-        output
-            .par_iter_mut()
-            .enumerate()
-            .for_each(|(index, value)| {
-                let token = index / hidden_size;
-                let row = index % hidden_size;
-                *value = assignments_by_token[token]
-                    .iter()
-                    .map(|&assignment_index| {
-                        let assignment = &assignments[assignment_index];
-                        let input = &quantized_intermediate[assignment_index * intermediate_q8_bytes
-                            ..(assignment_index + 1) * intermediate_q8_bytes];
-                        assignment.weight
-                            * dot_qk_q8_k_unchecked(
-                                down.kind,
-                                down.row(assignment.expert, row),
-                                input,
-                            )
-                    })
-                    .sum();
-            });
-    });
     Ok(())
 }
 
