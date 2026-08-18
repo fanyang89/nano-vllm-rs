@@ -1,9 +1,9 @@
-use burn::tensor::{DType, Shape, Tensor as BurnTensor, TensorPrimitive, ops::FloatTensor};
+use burn::tensor::{ops::FloatTensor, DType, Shape, Tensor as BurnTensor, TensorPrimitive};
 use burn_cubecl::{
-    BoolElement, CubeBackend, CubeRuntime, FloatElement, IntElement, kernel::into_contiguous,
-    tensor::CubeTensor,
+    kernel::into_contiguous, tensor::CubeTensor, BoolElement, CubeBackend, CubeRuntime,
+    FloatElement, IntElement,
 };
-use cubecl::{CubeCount, CubeDim, cube, prelude::*};
+use cubecl::{cube, prelude::*, CubeCount, CubeDim};
 
 pub trait GatedDeltaBackend: burn::tensor::backend::Backend {
     fn causal_conv_step(

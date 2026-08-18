@@ -1,7 +1,9 @@
-use anyhow::{Result, ensure};
+use anyhow::{ensure, Result};
 
 #[cfg(any(feature = "cpu", feature = "cuda"))]
 pub mod cube;
+#[cfg(any(feature = "cpu", feature = "cuda"))]
+pub mod layer;
 
 #[derive(Debug, Clone)]
 pub struct CausalConvState {

@@ -1,0 +1,353 @@
+use anyhow::{Context, Result, ensure};
+use burn::tensor::{
+    DType, Element, Tensor, TensorData,
+    activation::{sigmoid, silu, softplus},
+};
+
+use super::cube::{GatedDeltaBackend, causal_conv_step, recurrent_delta_step};
+use crate::gguf::{GgmlType, GgufFile};
+use crate::model::qwen35moe::{GgufLinear, Qwen35MoeConfig, TokenMixerTensorNames, f32_data};
+use crate::quant::cube::QuantizedMatmulBackend;
+
+#[derive(Clone)]
+pub struct GatedDeltaCache<B: burn::tensor::backend::Backend> {
+    pub conv: Tensor<B, 3>,
+    pub recurrent: Tensor<B, 4>,
+}
+
+impl<B: burn::tensor::backend::Backend> GatedDeltaCache<B> {
+    pub fn new(batch_size: usize, config: &Qwen35MoeConfig, device: &B::Device) -> Self {
+        let conv_dim =
+            2 * config.linear_num_key_heads * config.linear_head_dim + config.linear_inner_size;
+        Self {
+            conv: Tensor::<B, 3>::zeros(
+                [batch_size, conv_dim, config.linear_conv_kernel_dim],
+                device,
+            )
+            .cast(DType::F32),
+            recurrent: Tensor::<B, 4>::zeros(
+                [
+                    batch_size,
+                    config.linear_num_value_heads,
+                    config.linear_head_dim,
+                    config.linear_head_dim,
+                ],
+                device,
+            )
+            .cast(DType::F32),
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct GatedDeltaNet<B: QuantizedMatmulBackend + GatedDeltaBackend> {
+    qkv: GgufLinear<B>,
+    gate: GgufLinear<B>,
+    beta: GgufLinear<B>,
+    alpha: GgufLinear<B>,
+    output: GgufLinear<B>,
+    conv_weight: Tensor<B, 2>,
+    time_step_bias: Tensor<B, 1>,
+    decay_log: Tensor<B, 1>,
+    norm_weight: Tensor<B, 1>,
+    num_key_heads: usize,
+    num_value_heads: usize,
+    head_dim: usize,
+    conv_dim: usize,
+    rms_norm_eps: f64,
+}
+
+impl<B: QuantizedMatmulBackend + GatedDeltaBackend> GatedDeltaNet<B> {
+    pub fn load(
+        gguf: &GgufFile,
+        names: &TokenMixerTensorNames,
+        config: &Qwen35MoeConfig,
+        device: &B::Device,
+    ) -> Result<Self> {
+        let TokenMixerTensorNames::GatedDeltaNet {
+            qkv,
+            gate,
+            conv1d,
+            time_step_bias,
+            decay,
+            beta,
+            alpha,
+            norm,
+            output,
+        } = names
+        else {
+            anyhow::bail!("cannot load Gated DeltaNet from full-attention tensor names");
+        };
+        let key_dim = config.linear_num_key_heads * config.linear_head_dim;
+        let conv_dim = 2 * key_dim + config.linear_inner_size;
+        ensure!(
+            config.linear_inner_size == config.linear_num_value_heads * config.linear_head_dim,
+            "Gated DeltaNet inner size mismatch"
+        );
+
+        Ok(Self {
+            qkv: load_linear(gguf, qkv, [conv_dim, config.hidden_size], device)?,
+            gate: load_linear(
+                gguf,
+                gate,
+                [config.linear_inner_size, config.hidden_size],
+                device,
+            )?,
+            beta: load_linear(
+                gguf,
+                beta,
+                [config.linear_num_value_heads, config.hidden_size],
+                device,
+            )?,
+            alpha: load_linear(
+                gguf,
+                alpha,
+                [config.linear_num_value_heads, config.hidden_size],
+                device,
+            )?,
+            output: load_linear(
+                gguf,
+                output,
+                [config.hidden_size, config.linear_inner_size],
+                device,
+            )?,
+            conv_weight: load_f32_2d(
+                gguf,
+                conv1d,
+                [conv_dim, config.linear_conv_kernel_dim],
+                device,
+            )?,
+            time_step_bias: load_f32_1d(
+                gguf,
+                time_step_bias,
+                config.linear_num_value_heads,
+                device,
+            )?,
+            decay_log: load_f32_1d(gguf, decay, config.linear_num_value_heads, device)?,
+            norm_weight: load_f32_1d(gguf, norm, config.linear_head_dim, device)?,
+            num_key_heads: config.linear_num_key_heads,
+            num_value_heads: config.linear_num_value_heads,
+            head_dim: config.linear_head_dim,
+            conv_dim,
+            rms_norm_eps: config.rms_norm_eps,
+        })
+    }
+
+    pub fn forward_decode(
+        &self,
+        hidden: Tensor<B, 2>,
+        cache: GatedDeltaCache<B>,
+    ) -> Result<(Tensor<B, 2>, GatedDeltaCache<B>)> {
+        let [batch_size, hidden_size] = hidden.dims();
+        ensure!(
+            cache.conv.dims() == [batch_size, self.conv_dim, self.conv_weight.dims()[1]],
+            "Gated DeltaNet conv cache shape mismatch"
+        );
+        ensure!(
+            cache.recurrent.dims()
+                == [
+                    batch_size,
+                    self.num_value_heads,
+                    self.head_dim,
+                    self.head_dim
+                ],
+            "Gated DeltaNet recurrent cache shape mismatch"
+        );
+        let native_dtype = <B::FloatElem as Element>::dtype();
+
+        let mixed = self.qkv.forward(hidden.clone());
+        let z = self.gate.forward(hidden.clone()).cast(DType::F32);
+        let beta = sigmoid(self.beta.forward(hidden.clone()).cast(DType::F32));
+        let alpha = self.alpha.forward(hidden).cast(DType::F32);
+        let decay = recurrent_decay(alpha, self.time_step_bias.clone(), self.decay_log.clone());
+        let (mixed, conv) = causal_conv_step(mixed, self.conv_weight.clone(), cache.conv);
+
+        let key_dim = self.num_key_heads * self.head_dim;
+        let query = mixed.clone().slice([0..batch_size, 0..key_dim]).reshape([
+            batch_size,
+            self.num_key_heads,
+            self.head_dim,
+        ]);
+        let key = mixed
+            .clone()
+            .slice([0..batch_size, key_dim..2 * key_dim])
+            .reshape([batch_size, self.num_key_heads, self.head_dim]);
+        let value = mixed
+            .slice([0..batch_size, 2 * key_dim..self.conv_dim])
+            .reshape([batch_size, self.num_value_heads, self.head_dim]);
+        let repeats = self.num_value_heads / self.num_key_heads;
+        let query = query.unsqueeze_dim::<4>(2).repeat_dim(2, repeats).reshape([
+            batch_size,
+            self.num_value_heads,
+            self.head_dim,
+        ]);
+        let key = key.unsqueeze_dim::<4>(2).repeat_dim(2, repeats).reshape([
+            batch_size,
+            self.num_value_heads,
+            self.head_dim,
+        ]);
+        let (core, recurrent) =
+            recurrent_delta_step(query, key, value, decay, beta, cache.recurrent);
+
+        let flat_rows = batch_size * self.num_value_heads;
+        let core = core.reshape([flat_rows, self.head_dim]);
+        let inv_rms = core
+            .clone()
+            .powf_scalar(2.0)
+            .mean_dim(1)
+            .add_scalar(self.rms_norm_eps as f32)
+            .sqrt()
+            .recip();
+        let normalized = core * inv_rms * self.norm_weight.clone().unsqueeze_dim::<2>(0);
+        let gated = normalized * silu(z.reshape([flat_rows, self.head_dim]));
+        let output = self.output.forward(
+            gated
+                .reshape([batch_size, self.num_value_heads * self.head_dim])
+                .cast(native_dtype),
+        );
+        ensure!(
+            output.dims() == [batch_size, hidden_size],
+            "Gated DeltaNet output shape mismatch"
+        );
+        Ok((output, GatedDeltaCache { conv, recurrent }))
+    }
+}
+
+fn recurrent_decay<B: burn::tensor::backend::Backend>(
+    alpha: Tensor<B, 2>,
+    time_step_bias: Tensor<B, 1>,
+    decay_log: Tensor<B, 1>,
+) -> Tensor<B, 2> {
+    -(softplus(alpha + time_step_bias.unsqueeze_dim::<2>(0), 1.0)
+        * decay_log.exp().unsqueeze_dim::<2>(0))
+}
+
+fn load_linear<B: QuantizedMatmulBackend>(
+    gguf: &GgufFile,
+    name: &str,
+    expected_shape: [usize; 2],
+    device: &B::Device,
+) -> Result<GgufLinear<B>> {
+    ensure!(
+        gguf.tensor_info(name)?.shape == expected_shape,
+        "GGUF linear tensor {name} shape mismatch"
+    );
+    GgufLinear::load(gguf, name, device)
+}
+
+fn load_f32_1d<B: burn::tensor::backend::Backend>(
+    gguf: &GgufFile,
+    name: &str,
+    length: usize,
+    device: &B::Device,
+) -> Result<Tensor<B, 1>> {
+    let info = gguf.tensor_info(name)?;
+    ensure!(info.shape == [length], "GGUF tensor {name} shape mismatch");
+    ensure!(info.kind == GgmlType::F32, "GGUF tensor {name} must be F32");
+    let data = f32_data(gguf.tensor_data(name)?, length, name)?;
+    Ok(Tensor::<B, 1>::from_data(TensorData::new(data, [length]), device).cast(DType::F32))
+}
+
+fn load_f32_2d<B: burn::tensor::backend::Backend>(
+    gguf: &GgufFile,
+    name: &str,
+    shape: [usize; 2],
+    device: &B::Device,
+) -> Result<Tensor<B, 2>> {
+    let info = gguf.tensor_info(name)?;
+    ensure!(info.shape == shape, "GGUF tensor {name} shape mismatch");
+    ensure!(info.kind == GgmlType::F32, "GGUF tensor {name} must be F32");
+    let data = f32_data(gguf.tensor_data(name)?, shape[0] * shape[1], name)
+        .with_context(|| format!("failed to decode GGUF tensor {name}"))?;
+    Ok(Tensor::<B, 2>::from_data(TensorData::new(data, shape), device).cast(DType::F32))
+}
+
+#[cfg(all(test, feature = "cpu"))]
+mod tests {
+    use super::*;
+    use crate::backend::CpuBackend;
+    use crate::model::qwen35moe::{LayerTensorNames, Qwen35MoeConfig};
+
+    #[test]
+    fn computes_negative_exponential_recurrent_decay() {
+        let device = Default::default();
+        let alpha = Tensor::<CpuBackend, 2>::zeros([1, 1], &device).cast(DType::F32);
+        let bias = Tensor::<CpuBackend, 1>::zeros([1], &device).cast(DType::F32);
+        let decay_log =
+            Tensor::<CpuBackend, 1>::from_data(TensorData::new(vec![2.0_f32.ln()], [1]), &device)
+                .cast(DType::F32);
+        let actual = recurrent_decay(alpha, bias, decay_log)
+            .into_data()
+            .to_vec::<f32>()
+            .unwrap()[0];
+
+        assert!((actual + 2.0 * 2.0_f32.ln()).abs() < 1e-5);
+    }
+
+    #[test]
+    #[ignore = "requires NANO_VLLM_TEST_GGUF to point to a sparse qwen35moe GGUF"]
+    fn loads_real_gdn_layer_and_runs_decode() {
+        let path = std::env::var("NANO_VLLM_TEST_GGUF").expect("NANO_VLLM_TEST_GGUF is not set");
+        let gguf = GgufFile::open(path).unwrap();
+        let config = Qwen35MoeConfig::from_gguf(&gguf).unwrap();
+        let names = LayerTensorNames::new(0, config.layer_kind(0));
+        let device = Default::default();
+        let layer =
+            GatedDeltaNet::<CpuBackend>::load(&gguf, &names.token_mixer, &config, &device).unwrap();
+        let hidden = Tensor::<CpuBackend, 2>::zeros([1, config.hidden_size], &device);
+        let cache = GatedDeltaCache::new(1, &config, &device);
+        let (output, cache) = layer.forward_decode(hidden, cache).unwrap();
+
+        assert_eq!(output.dims(), [1, config.hidden_size]);
+        assert_eq!(
+            cache.conv.dims(),
+            [1, layer.conv_dim, config.linear_conv_kernel_dim]
+        );
+        assert_eq!(
+            cache.recurrent.dims(),
+            [
+                1,
+                config.linear_num_value_heads,
+                config.linear_head_dim,
+                config.linear_head_dim,
+            ]
+        );
+    }
+}
+
+#[cfg(all(test, feature = "cuda"))]
+mod cuda_tests {
+    use super::*;
+    use crate::backend::CudaBackend;
+    use crate::model::qwen35moe::{LayerTensorNames, Qwen35MoeConfig};
+
+    #[test]
+    #[ignore = "requires NANO_VLLM_TEST_GGUF to point to a sparse qwen35moe GGUF"]
+    fn loads_real_gdn_layer_and_runs_cuda_decode() {
+        let path = std::env::var("NANO_VLLM_TEST_GGUF").expect("NANO_VLLM_TEST_GGUF is not set");
+        let gguf = GgufFile::open(path).unwrap();
+        let config = Qwen35MoeConfig::from_gguf(&gguf).unwrap();
+        let names = LayerTensorNames::new(0, config.layer_kind(0));
+        let device = Default::default();
+        let layer = GatedDeltaNet::<CudaBackend>::load(&gguf, &names.token_mixer, &config, &device)
+            .unwrap();
+        let hidden = Tensor::<CudaBackend, 2>::zeros([1, config.hidden_size], &device);
+        let cache = GatedDeltaCache::new(1, &config, &device);
+        let (output, cache) = layer.forward_decode(hidden, cache).unwrap();
+
+        assert_eq!(output.dims(), [1, config.hidden_size]);
+        assert_eq!(
+            cache.conv.dims(),
+            [1, layer.conv_dim, config.linear_conv_kernel_dim]
+        );
+        assert_eq!(
+            cache.recurrent.dims(),
+            [
+                1,
+                config.linear_num_value_heads,
+                config.linear_head_dim,
+                config.linear_head_dim,
+            ]
+        );
+    }
+}
