@@ -7,7 +7,8 @@
 [GeeeekExplorer/nano-vllm](https://github.com/GeeeekExplorer/nano-vllm).
 
 The current implementation supports Qwen3-style models from Hugging Face
-`safetensors` directories and a subset of Qwen3 GGUF files.
+`safetensors` directories, Qwen3 GGUF files, and Qwen3.6 MoE GGUF models with a
+CUDA trunk and CPU-resident experts.
 
 ## Run Inference
 
@@ -57,9 +58,13 @@ cargo run --release --no-default-features --features cuda -- \
 
 Supported GGUF tensor types currently include:
 - `F32`, `F16`, `BF16`
-- `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`, `Q8_1`, `Q6K`
+- `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`, `Q8_1`
+- `Q4K`, `Q5K`, `Q6K`, `Q8_0` packed CubeCL kernels for Qwen3.6 MoE
 
-Unsupported K-quant formats such as `Q4_K_M` currently fail early with an explicit error because `Q4K` dequantization is not implemented yet.
+Qwen3.6 MoE keeps packed experts in system RAM and runs the model trunk on CUDA.
+CUDA memory autotuning accounts for packed trunk weights, paged KV cache, and
+per-sequence Gated DeltaNet state. Prefix caching is disabled for this hybrid
+architecture so preempted sequences are recomputed safely.
 
 If the GGUF directory does not contain `tokenizer.json`, set `NANO_VLLM_TOKENIZER_PATH` or pass `TOKENIZER=...` to the Taskfile benchmark task.
 
