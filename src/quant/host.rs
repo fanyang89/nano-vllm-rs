@@ -1,4 +1,4 @@
-use anyhow::{Result, bail, ensure};
+use anyhow::{bail, ensure, Result};
 
 use crate::gguf::GgmlType;
 
