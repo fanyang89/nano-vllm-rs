@@ -1,12 +1,15 @@
-use anyhow::{Context, Result, ensure};
+use anyhow::{ensure, Context, Result};
 use burn::tensor::{
-    DType, Element, Tensor, TensorData,
     activation::{sigmoid, silu, softplus},
+    DType, Element, Tensor, TensorData,
 };
 
-use super::cube::{GatedDeltaBackend, causal_conv_step, recurrent_delta_step};
+use super::cube::{
+    causal_conv_scan, causal_conv_step, recurrent_delta_scan, recurrent_delta_step,
+    GatedDeltaBackend,
+};
 use crate::gguf::{GgmlType, GgufFile};
-use crate::model::qwen35moe::{GgufLinear, Qwen35MoeConfig, TokenMixerTensorNames, f32_data};
+use crate::model::qwen35moe::{f32_data, GgufLinear, Qwen35MoeConfig, TokenMixerTensorNames};
 use crate::quant::cube::QuantizedMatmulBackend;
 
 #[derive(Clone)]
@@ -176,7 +179,6 @@ impl<B: QuantizedMatmulBackend + GatedDeltaBackend> GatedDeltaNet<B> {
         cache: GatedDeltaCache<B>,
     ) -> (Tensor<B, 2>, GatedDeltaCache<B>) {
         let batch_size = mixed.dims()[0];
-        let native_dtype = <B::FloatElem as Element>::dtype();
         let (mixed, conv) = causal_conv_step(mixed, self.conv_weight.clone(), cache.conv);
 
         let key_dim = self.num_key_heads * self.head_dim;
@@ -205,7 +207,13 @@ impl<B: QuantizedMatmulBackend + GatedDeltaBackend> GatedDeltaNet<B> {
             self.rms_norm_eps as f32,
         );
 
-        let flat_rows = batch_size * self.num_value_heads;
+        let gated = self.normalize_and_gate(core, z, batch_size);
+        (gated, GatedDeltaCache { conv, recurrent })
+    }
+
+    fn normalize_and_gate(&self, core: Tensor<B, 3>, z: Tensor<B, 2>, rows: usize) -> Tensor<B, 2> {
+        let native_dtype = <B::FloatElem as Element>::dtype();
+        let flat_rows = rows * self.num_value_heads;
         let core = core.reshape([flat_rows, self.head_dim]);
         let inv_rms = core
             .clone()
@@ -216,12 +224,9 @@ impl<B: QuantizedMatmulBackend + GatedDeltaBackend> GatedDeltaNet<B> {
             .recip();
         let normalized = core * inv_rms * self.norm_weight.clone().unsqueeze_dim::<2>(0);
         let gated = normalized * silu(z.reshape([flat_rows, self.head_dim]));
-        (
-            gated
-                .reshape([batch_size, self.num_value_heads * self.head_dim])
-                .cast(native_dtype),
-            GatedDeltaCache { conv, recurrent },
-        )
+        gated
+            .reshape([rows, self.num_value_heads * self.head_dim])
+            .cast(native_dtype)
     }
 
     pub fn forward_prefill(
@@ -247,8 +252,16 @@ impl<B: QuantizedMatmulBackend + GatedDeltaBackend> GatedDeltaNet<B> {
         let [cache_batch, conv_dim, conv_kernel] = cache.conv.dims();
         let [recurrent_batch, value_heads, key_dim, value_dim] = cache.recurrent.dims();
         ensure!(
-            cache_batch == batch_size && recurrent_batch == batch_size,
-            "Gated DeltaNet prefill cache batch mismatch"
+            [cache_batch, conv_dim, conv_kernel]
+                == [batch_size, self.conv_dim, self.conv_weight.dims()[1]]
+                && [recurrent_batch, value_heads, key_dim, value_dim]
+                    == [
+                        batch_size,
+                        self.num_value_heads,
+                        self.head_dim,
+                        self.head_dim,
+                    ],
+            "Gated DeltaNet prefill cache shape mismatch"
         );
 
         let mixed = self.qkv.forward(hidden.clone());
@@ -257,56 +270,45 @@ impl<B: QuantizedMatmulBackend + GatedDeltaBackend> GatedDeltaNet<B> {
         let alpha = self.alpha.forward(hidden).cast(DType::F32);
         let decay = recurrent_decay(alpha, self.time_step_bias.clone(), self.decay.clone());
 
-        let mut gated_outputs = Vec::with_capacity(tokens);
-        let mut conv_states = Vec::with_capacity(batch_size);
-        let mut recurrent_states = Vec::with_capacity(batch_size);
-        for sequence in 0..batch_size {
-            let start = cumulative_lengths[sequence] as usize;
-            let end = cumulative_lengths[sequence + 1] as usize;
-            let mut sequence_cache = GatedDeltaCache {
-                conv: cache.conv.clone().slice([
-                    sequence..sequence + 1,
-                    0..conv_dim,
-                    0..conv_kernel,
-                ]),
-                recurrent: cache.recurrent.clone().slice([
-                    sequence..sequence + 1,
-                    0..value_heads,
-                    0..key_dim,
-                    0..value_dim,
-                ]),
-            };
-            for token in start..end {
-                let token_mixed = mixed.clone().slice([token..token + 1, 0..self.conv_dim]);
-                let token_z = z
-                    .clone()
-                    .slice([token..token + 1, 0..self.num_value_heads * self.head_dim]);
-                let token_beta = beta
-                    .clone()
-                    .slice([token..token + 1, 0..self.num_value_heads]);
-                let token_decay = decay
-                    .clone()
-                    .slice([token..token + 1, 0..self.num_value_heads]);
-                let (gated, next_cache) = self.forward_recurrent_step(
-                    token_mixed,
-                    token_z,
-                    token_beta,
-                    token_decay,
-                    sequence_cache,
-                );
-                gated_outputs.push(gated);
-                sequence_cache = next_cache;
-            }
-            conv_states.push(sequence_cache.conv);
-            recurrent_states.push(sequence_cache.recurrent);
-        }
+        let device = mixed.device();
+        let cumulative = Tensor::<B, 1, burn::tensor::Int>::from_data(
+            TensorData::new(cumulative_lengths.to_vec(), [batch_size + 1]),
+            &device,
+        );
+        let (mixed, conv) = causal_conv_scan(
+            mixed,
+            self.conv_weight.clone(),
+            cache.conv,
+            cumulative.clone(),
+        );
+        let key_dim = self.num_key_heads * self.head_dim;
+        let query = mixed.clone().slice([0..tokens, 0..key_dim]).reshape([
+            tokens,
+            self.num_key_heads,
+            self.head_dim,
+        ]);
+        let key = mixed
+            .clone()
+            .slice([0..tokens, key_dim..2 * key_dim])
+            .reshape([tokens, self.num_key_heads, self.head_dim]);
+        let value = mixed
+            .slice([0..tokens, 2 * key_dim..self.conv_dim])
+            .reshape([tokens, self.num_value_heads, self.head_dim]);
+        let (core, recurrent) = recurrent_delta_scan(
+            query,
+            key,
+            value,
+            decay,
+            beta,
+            cache.recurrent,
+            cumulative,
+            self.rms_norm_eps as f32,
+        );
+        let gated = self.normalize_and_gate(core, z, tokens);
 
         Ok((
-            self.output.forward(Tensor::cat(gated_outputs, 0)),
-            GatedDeltaCache {
-                conv: Tensor::cat(conv_states, 0),
-                recurrent: Tensor::cat(recurrent_states, 0),
-            },
+            self.output.forward(gated),
+            GatedDeltaCache { conv, recurrent },
         ))
     }
 }
@@ -494,21 +496,31 @@ mod cuda_tests {
         let (batched, batched_cache) = layer
             .forward_prefill(
                 hidden.clone(),
-                &[0, tokens as i32],
-                GatedDeltaCache::new(1, &config, &device),
+                &[0, 2, tokens as i32],
+                GatedDeltaCache::new(2, &config, &device),
             )
             .unwrap();
-        let mut cache = GatedDeltaCache::new(1, &config, &device);
         let mut outputs = Vec::with_capacity(tokens);
-        for token in 0..tokens {
-            let token_hidden = hidden
-                .clone()
-                .slice([token..token + 1, 0..config.hidden_size]);
-            let (output, next_cache) = layer.forward_decode(token_hidden, cache).unwrap();
-            outputs.push(output);
-            cache = next_cache;
+        let mut conv_states = Vec::with_capacity(2);
+        let mut recurrent_states = Vec::with_capacity(2);
+        for (start, end) in [(0, 2), (2, tokens)] {
+            let mut cache = GatedDeltaCache::new(1, &config, &device);
+            for token in start..end {
+                let token_hidden = hidden
+                    .clone()
+                    .slice([token..token + 1, 0..config.hidden_size]);
+                let (output, next_cache) = layer.forward_decode(token_hidden, cache).unwrap();
+                outputs.push(output);
+                cache = next_cache;
+            }
+            conv_states.push(cache.conv);
+            recurrent_states.push(cache.recurrent);
         }
         let repeated = Tensor::cat(outputs, 0);
+        let repeated_cache = GatedDeltaCache {
+            conv: Tensor::cat(conv_states, 0),
+            recurrent: Tensor::cat(recurrent_states, 0),
+        };
 
         batched
             .into_data()
@@ -516,10 +528,10 @@ mod cuda_tests {
         batched_cache
             .conv
             .into_data()
-            .assert_approx_eq::<f32>(&cache.conv.into_data(), Tolerance::absolute(1e-4));
-        batched_cache
-            .recurrent
-            .into_data()
-            .assert_approx_eq::<f32>(&cache.recurrent.into_data(), Tolerance::absolute(1e-4));
+            .assert_approx_eq::<f32>(&repeated_cache.conv.into_data(), Tolerance::absolute(1e-4));
+        batched_cache.recurrent.into_data().assert_approx_eq::<f32>(
+            &repeated_cache.recurrent.into_data(),
+            Tolerance::absolute(1e-4),
+        );
     }
 }
