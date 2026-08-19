@@ -1,13 +1,13 @@
-use anyhow::{Result, ensure};
+use anyhow::{ensure, Result};
 use burn::tensor::{
-    Int, Shape, Tensor as BurnTensor, TensorData, TensorPrimitive,
     ops::{FloatTensor, IntTensor, IntTensorOps},
+    Int, Shape, Tensor as BurnTensor, TensorData, TensorPrimitive,
 };
 use burn_cubecl::{
-    BoolElement, CubeBackend, CubeRuntime, FloatElement, IntElement, kernel::into_contiguous,
-    tensor::CubeTensor,
+    kernel::into_contiguous, tensor::CubeTensor, BoolElement, CubeBackend, CubeRuntime,
+    FloatElement, IntElement,
 };
-use cubecl::{CubeCount, CubeDim, cube, frontend::FloatBits, prelude::*};
+use cubecl::{cube, frontend::FloatBits, prelude::*, CubeCount, CubeDim};
 use half::f16 as Half;
 
 use super::{
@@ -18,6 +18,7 @@ use crate::gguf::GgmlType;
 
 const Q8_0_BATCH_ROWS_PER_CUBE: usize = 4;
 const Q8_0_BATCH_TOKENS_PER_CUBE: usize = 4;
+const Q8_0_DECODE_WARPS_PER_CUBE: usize = 4;
 const Q8_0_SHARED_COLS: usize = 128;
 const Q8_0_SHARED_TOKENS_PER_CUBE: usize = 8;
 
@@ -255,8 +256,14 @@ impl<R: CubeRuntime, F: FloatElement, I: IntElement, BT: BoolElement> QuantizedM
                 } else {
                     let tokens = output_elements / rows;
                     if tokens == 1 {
-                        let cube_dim = CubeDim::new_1d(Q8_0_BLOCK_VALUES as u32);
-                        let cube_count = CubeCount::Static(output_elements as u32, 1, 1);
+                        let cube_dim = CubeDim::new_1d(
+                            (Q8_0_BLOCK_VALUES * Q8_0_DECODE_WARPS_PER_CUBE) as u32,
+                        );
+                        let cube_count = CubeCount::Static(
+                            output_elements.div_ceil(Q8_0_DECODE_WARPS_PER_CUBE) as u32,
+                            1,
+                            1,
+                        );
                         q8_0_matvec_plane_kernel::launch::<F, R>(
                             &input.client,
                             cube_count,
@@ -643,7 +650,9 @@ fn q8_0_matvec_plane_kernel<F: Float>(
     #[comptime] rows: usize,
     #[comptime] cols: usize,
 ) {
-    let output_index = CUBE_POS_X as usize;
+    let warp = UNIT_POS_X as usize / Q8_0_BLOCK_VALUES;
+    let lane = UNIT_POS_X as usize % Q8_0_BLOCK_VALUES;
+    let output_index = CUBE_POS_X as usize * Q8_0_DECODE_WARPS_PER_CUBE + warp;
     if output_index >= output.len() {
         terminate!();
     }
@@ -652,13 +661,13 @@ fn q8_0_matvec_plane_kernel<F: Float>(
     let input_offset = output_index / rows * cols;
     let row_offset = row * cols / Q8_0_BLOCK_VALUES * Q8_0_BLOCK_BYTES;
     let mut sum = 0.0f32;
-    let mut col = UNIT_POS_X as usize;
+    let mut col = lane;
     while col < cols {
         sum += q8_0_value(weight, row_offset, col) * f32::cast_from(input[input_offset + col]);
         col += Q8_0_BLOCK_VALUES;
     }
     let sum = plane_sum(sum);
-    if UNIT_POS_X == 0 {
+    if lane == 0 {
         output[output_index] = F::cast_from(sum);
     }
 }
@@ -1305,8 +1314,15 @@ mod cuda_tests {
 
     #[test]
     fn cube_cuda_q8_0_matmul_matches_reference() {
-        let tokens = 9;
-        let rows = 2;
+        assert_q8_0_matmul_matches_reference(9, 2);
+    }
+
+    #[test]
+    fn cube_cuda_q8_0_matvec_matches_reference() {
+        assert_q8_0_matmul_matches_reference(1, 6);
+    }
+
+    fn assert_q8_0_matmul_matches_reference(tokens: usize, rows: usize) {
         let cols = 64;
         let mut data = vec![0; rows * cols / Q8_0_BLOCK_VALUES * Q8_0_BLOCK_BYTES];
         for (block_index, block) in data.chunks_exact_mut(Q8_0_BLOCK_BYTES).enumerate() {
