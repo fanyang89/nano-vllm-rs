@@ -1,14 +1,14 @@
 use std::env;
 use std::sync::OnceLock;
 
-use anyhow::{Context, Result, anyhow, bail, ensure};
+use anyhow::{anyhow, bail, ensure, Context, Result};
 use rayon::prelude::*;
 use rayon::{ThreadPool, ThreadPoolBuilder};
 
 use crate::gguf::{GgmlType, GgufFile, GgufTensorBytes};
 use crate::model::qwen35moe::{ExpertGateUpTensorNames, MoeTensorNames, Qwen35MoeConfig};
 use crate::quant::host::{
-    Q8_K_BLOCK_BYTES, Q8_K_BLOCK_VALUES, dot_qk_q8_k_unchecked, quantize_q8_k_into,
+    dot_qk_q8_k_unchecked, quantize_q8_k_into, Q8_K_BLOCK_BYTES, Q8_K_BLOCK_VALUES,
 };
 use crate::quant::{Q4_K_BLOCK_BYTES, Q5_K_BLOCK_BYTES, Q6_K_BLOCK_BYTES};
 
@@ -342,31 +342,29 @@ fn execute_slices(
     })?;
 
     let intermediate_q8_bytes = q8_row_bytes(intermediate_size)?;
-    let mut intermediate = vec![0.0; assignments.len() * intermediate_size];
+    let blocks_per_intermediate = intermediate_size / Q8_K_BLOCK_VALUES;
+    let mut quantized_intermediate = vec![0; assignments.len() * intermediate_q8_bytes];
     pool.install(|| {
-        intermediate
-            .par_iter_mut()
+        quantized_intermediate
+            .par_chunks_exact_mut(Q8_K_BLOCK_BYTES)
             .enumerate()
-            .for_each(|(index, value)| {
-                let assignment_index = index / intermediate_size;
-                let row = index % intermediate_size;
+            .try_for_each(|(block_index, packed)| {
+                let assignment_index = block_index / blocks_per_intermediate;
+                let row_start = block_index % blocks_per_intermediate * Q8_K_BLOCK_VALUES;
                 let assignment = &assignments[assignment_index];
                 let input = &quantized_input[assignment.token * input_q8_row_bytes
                     ..(assignment.token + 1) * input_q8_row_bytes];
-                let (gate, gate_kind, up, up_kind) =
-                    gate_up.rows(assignment.expert, row, intermediate_size);
-                let gate = dot_qk_q8_k_unchecked(gate_kind, gate, input);
-                let up = dot_qk_q8_k_unchecked(up_kind, up, input);
-                *value = gate / (1.0 + (-gate).exp()) * up;
-            });
-    });
-
-    let mut quantized_intermediate = vec![0; assignments.len() * intermediate_q8_bytes];
-    pool.install(|| {
-        intermediate
-            .par_chunks_exact(intermediate_size)
-            .zip(quantized_intermediate.par_chunks_exact_mut(intermediate_q8_bytes))
-            .try_for_each(|(values, packed)| quantize_q8_k_into(values, packed))
+                let mut values = [0.0f32; Q8_K_BLOCK_VALUES];
+                for (row_offset, value) in values.iter_mut().enumerate() {
+                    let row = row_start + row_offset;
+                    let (gate, gate_kind, up, up_kind) =
+                        gate_up.rows(assignment.expert, row, intermediate_size);
+                    let gate = dot_qk_q8_k_unchecked(gate_kind, gate, input);
+                    let up = dot_qk_q8_k_unchecked(up_kind, up, input);
+                    *value = gate / (1.0 + (-gate).exp()) * up;
+                }
+                quantize_q8_k_into(&values, packed)
+            })
     })?;
 
     output.fill(0.0);
@@ -530,7 +528,7 @@ fn resolve_thread_count(configured: Option<&str>, logical_cpus: usize) -> Result
 mod tests {
     use super::*;
     use crate::quant::host::quantize_q8_k;
-    use crate::quant::{Q4_K_BLOCK_BYTES, Q5_K_BLOCK_BYTES, dequantize};
+    use crate::quant::{dequantize, Q4_K_BLOCK_BYTES, Q5_K_BLOCK_BYTES};
 
     const EXPERTS: usize = 2;
     const HIDDEN: usize = 256;
@@ -631,24 +629,20 @@ mod tests {
             PackedExpertSlice::new(&gate, GgmlType::Q4K, [EXPERTS, INTERMEDIATE, 255], "gate")
                 .is_err()
         );
-        assert!(
-            PackedExpertSlice::new(
-                &gate[..gate.len() - 1],
-                GgmlType::Q4K,
-                [EXPERTS, INTERMEDIATE, HIDDEN],
-                "gate"
-            )
-            .is_err()
-        );
-        assert!(
-            PackedExpertSlice::new(
-                &gate,
-                GgmlType::Q8_0,
-                [EXPERTS, INTERMEDIATE, HIDDEN],
-                "gate"
-            )
-            .is_err()
-        );
+        assert!(PackedExpertSlice::new(
+            &gate[..gate.len() - 1],
+            GgmlType::Q4K,
+            [EXPERTS, INTERMEDIATE, HIDDEN],
+            "gate"
+        )
+        .is_err());
+        assert!(PackedExpertSlice::new(
+            &gate,
+            GgmlType::Q8_0,
+            [EXPERTS, INTERMEDIATE, HIDDEN],
+            "gate"
+        )
+        .is_err());
 
         let gate_up = GateUpSlice::Split {
             gate: descriptor(&gate, GgmlType::Q4K, [EXPERTS, INTERMEDIATE, HIDDEN]),
