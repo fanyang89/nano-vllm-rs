@@ -5,7 +5,7 @@ use crate::backend::BackendMemoryKind;
 use crate::config::{EngineConfig, ModelConfig};
 use crate::engine::kv_cache::KvCache;
 use crate::engine::sequence::Sequence;
-use crate::layers::sampler;
+use crate::layers::sampler::{self, SamplerBackend};
 use crate::model::qwen3::Qwen3ForCausalLM;
 #[cfg(any(feature = "cpu", feature = "cuda"))]
 use crate::model::qwen35moe::causal_lm::{Qwen35MoeCache, Qwen35MoeForCausalLM};
@@ -35,7 +35,9 @@ pub trait RunnableModel<B: Backend<IntElem = i32>>: Send {
     fn clear_sequences(&mut self, seq_ids: &[usize]);
 }
 
-pub trait ModelRunnerBackend: Backend<IntElem = i32> + BackendMemoryKind + Sized + 'static {
+pub trait ModelRunnerBackend:
+    Backend<IntElem = i32> + BackendMemoryKind + SamplerBackend + Sized + 'static
+{
     fn load_qwen35moe(
         model_path: &std::path::Path,
         num_blocks: usize,
