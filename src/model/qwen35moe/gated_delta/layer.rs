@@ -43,11 +43,77 @@ impl<B: burn::tensor::backend::Backend> GatedDeltaCache<B> {
 }
 
 #[derive(Clone)]
+enum DeltaParameters<B: QuantizedMatmulBackend> {
+    Fused {
+        weight: Tensor<B, 2>,
+        heads: usize,
+    },
+    Separate {
+        beta: GgufLinear<B>,
+        alpha: GgufLinear<B>,
+    },
+}
+
+impl<B: QuantizedMatmulBackend> DeltaParameters<B> {
+    fn load(
+        gguf: &GgufFile,
+        beta: &str,
+        alpha: &str,
+        heads: usize,
+        hidden_size: usize,
+        device: &B::Device,
+    ) -> Result<Self> {
+        let beta_info = gguf.tensor_info(beta)?;
+        let alpha_info = gguf.tensor_info(alpha)?;
+        let expected_shape = [heads, hidden_size];
+        ensure!(
+            beta_info.shape == expected_shape,
+            "GGUF linear tensor {beta} shape mismatch"
+        );
+        ensure!(
+            alpha_info.shape == expected_shape,
+            "GGUF linear tensor {alpha} shape mismatch"
+        );
+
+        if beta_info.kind == GgmlType::F32 && alpha_info.kind == GgmlType::F32 {
+            let elements = heads * hidden_size;
+            let mut data = f32_data(gguf.tensor_data(beta)?, elements, beta)?;
+            data.extend(f32_data(gguf.tensor_data(alpha)?, elements, alpha)?);
+            let weight =
+                Tensor::<B, 2>::from_data(TensorData::new(data, [2 * heads, hidden_size]), device)
+                    .cast(<B::FloatElem as Element>::dtype());
+            Ok(Self::Fused { weight, heads })
+        } else {
+            Ok(Self::Separate {
+                beta: GgufLinear::load(gguf, beta, device)?,
+                alpha: GgufLinear::load(gguf, alpha, device)?,
+            })
+        }
+    }
+
+    fn forward(&self, hidden: Tensor<B, 2>) -> (Tensor<B, 2>, Tensor<B, 2>) {
+        match self {
+            Self::Fused { weight, heads } => {
+                let batch = hidden.dims()[0];
+                let heads = *heads;
+                let projected = hidden.matmul(weight.clone().transpose()).cast(DType::F32);
+                let beta = sigmoid(projected.clone().slice([0..batch, 0..heads]));
+                let alpha = projected.slice([0..batch, heads..2 * heads]);
+                (beta, alpha)
+            }
+            Self::Separate { beta, alpha } => (
+                sigmoid(beta.forward(hidden.clone()).cast(DType::F32)),
+                alpha.forward(hidden).cast(DType::F32),
+            ),
+        }
+    }
+}
+
+#[derive(Clone)]
 pub struct GatedDeltaNet<B: QuantizedMatmulBackend + GatedDeltaBackend> {
     qkv: GgufLinear<B>,
     gate: GgufLinear<B>,
-    beta: GgufLinear<B>,
-    alpha: GgufLinear<B>,
+    delta_parameters: DeltaParameters<B>,
     output: GgufLinear<B>,
     conv_weight: Tensor<B, 2>,
     time_step_bias: Tensor<B, 1>,
@@ -96,16 +162,12 @@ impl<B: QuantizedMatmulBackend + GatedDeltaBackend> GatedDeltaNet<B> {
                 [config.linear_inner_size, config.hidden_size],
                 device,
             )?,
-            beta: load_linear(
+            delta_parameters: DeltaParameters::load(
                 gguf,
                 beta,
-                [config.linear_num_value_heads, config.hidden_size],
-                device,
-            )?,
-            alpha: load_linear(
-                gguf,
                 alpha,
-                [config.linear_num_value_heads, config.hidden_size],
+                config.linear_num_value_heads,
+                config.hidden_size,
                 device,
             )?,
             output: load_linear(
@@ -158,8 +220,7 @@ impl<B: QuantizedMatmulBackend + GatedDeltaBackend> GatedDeltaNet<B> {
         );
         let mixed = self.qkv.forward(hidden.clone());
         let z = self.gate.forward(hidden.clone()).cast(DType::F32);
-        let beta = sigmoid(self.beta.forward(hidden.clone()).cast(DType::F32));
-        let alpha = self.alpha.forward(hidden).cast(DType::F32);
+        let (beta, alpha) = self.delta_parameters.forward(hidden);
         let decay = recurrent_decay(alpha, self.time_step_bias.clone(), self.decay.clone());
         let (gated, cache) = self.forward_recurrent_step(mixed, z, beta, decay, cache);
         let output = self.output.forward(gated);
@@ -263,8 +324,7 @@ impl<B: QuantizedMatmulBackend + GatedDeltaBackend> GatedDeltaNet<B> {
 
         let mixed = self.qkv.forward(hidden.clone());
         let z = self.gate.forward(hidden.clone()).cast(DType::F32);
-        let beta = sigmoid(self.beta.forward(hidden.clone()).cast(DType::F32));
-        let alpha = self.alpha.forward(hidden).cast(DType::F32);
+        let (beta, alpha) = self.delta_parameters.forward(hidden);
         let decay = recurrent_decay(alpha, self.time_step_bias.clone(), self.decay.clone());
 
         let device = mixed.device();
@@ -363,6 +423,7 @@ mod tests {
     use super::*;
     use crate::backend::CpuBackend;
     use crate::model::qwen35moe::{LayerTensorNames, Qwen35MoeConfig};
+    use burn::tensor::Tolerance;
 
     #[test]
     fn applies_preconverted_gguf_recurrent_decay() {
@@ -377,6 +438,42 @@ mod tests {
             .unwrap()[0];
 
         assert!((actual + 2.0 * 2.0_f32.ln()).abs() < 1e-5);
+    }
+
+    #[test]
+    fn fused_delta_parameters_match_separate_projections() {
+        let device = Default::default();
+        let beta_values = vec![1.0f32, 2.0, 3.0, -1.0, 0.5, 2.0];
+        let alpha_values = vec![0.25f32, -2.0, 1.0, 4.0, 3.0, -0.5];
+        let mut fused_values = beta_values.clone();
+        fused_values.extend(alpha_values.clone());
+        let fused = DeltaParameters::<CpuBackend>::Fused {
+            weight: Tensor::from_data(TensorData::new(fused_values, [4, 3]), &device),
+            heads: 2,
+        };
+        let separate = DeltaParameters::<CpuBackend>::Separate {
+            beta: GgufLinear::Dense(Tensor::from_data(
+                TensorData::new(beta_values, [2, 3]),
+                &device,
+            )),
+            alpha: GgufLinear::Dense(Tensor::from_data(
+                TensorData::new(alpha_values, [2, 3]),
+                &device,
+            )),
+        };
+        let hidden = Tensor::from_data(
+            TensorData::new(vec![1.0f32, -2.0, 0.5, 3.0, 1.0, -1.0], [2, 3]),
+            &device,
+        );
+
+        let (fused_beta, fused_alpha) = fused.forward(hidden.clone());
+        let (separate_beta, separate_alpha) = separate.forward(hidden);
+        fused_beta
+            .into_data()
+            .assert_approx_eq::<f32>(&separate_beta.into_data(), Tolerance::absolute(1e-6));
+        fused_alpha
+            .into_data()
+            .assert_approx_eq::<f32>(&separate_alpha.into_data(), Tolerance::absolute(1e-6));
     }
 
     #[test]
