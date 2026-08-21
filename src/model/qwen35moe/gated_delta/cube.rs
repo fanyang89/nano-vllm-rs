@@ -25,7 +25,8 @@ pub trait GatedDeltaBackend: burn::tensor::backend::Backend<IntElem = i32> {
         decay: FloatTensor<Self>,
         beta: FloatTensor<Self>,
         state: FloatTensor<Self>,
-        _num_heads: usize,
+        num_key_heads: usize,
+        num_value_heads: usize,
         key_head_dim: usize,
         value_head_dim: usize,
         epsilon: f32,
@@ -95,30 +96,36 @@ pub fn recurrent_delta_step<B: GatedDeltaBackend>(
     state: BurnTensor<B, 4>,
     epsilon: f32,
 ) -> (BurnTensor<B, 3>, BurnTensor<B, 4>) {
-    let [batch_size, num_heads, key_head_dim] = query.dims();
-    assert!(num_heads > 0, "gated delta must have at least one head");
+    let [batch_size, num_key_heads, key_head_dim] = query.dims();
+    assert!(
+        num_key_heads > 0,
+        "gated delta must have at least one key head"
+    );
     assert!(key_head_dim > 0, "gated delta key head must be non-empty");
     assert_eq!(key.dims(), query.dims(), "gated delta key shape mismatch");
-    let [value_batch, value_heads, value_head_dim] = value.dims();
+    let [value_batch, num_value_heads, value_head_dim] = value.dims();
     assert!(
         value_head_dim > 0,
         "gated delta value head must be non-empty"
     );
     assert_eq!(value_batch, batch_size, "gated delta value batch mismatch");
-    assert_eq!(value_heads, num_heads, "gated delta value head mismatch");
+    assert!(
+        num_value_heads.is_multiple_of(num_key_heads),
+        "gated delta value heads must be divisible by key heads"
+    );
     assert_eq!(
         decay.dims(),
-        [batch_size, num_heads],
+        [batch_size, num_value_heads],
         "gated delta decay shape mismatch"
     );
     assert_eq!(
         beta.dims(),
-        [batch_size, num_heads],
+        [batch_size, num_value_heads],
         "gated delta beta shape mismatch"
     );
     assert_eq!(
         state.dims(),
-        [batch_size, num_heads, key_head_dim, value_head_dim],
+        [batch_size, num_value_heads, key_head_dim, value_head_dim],
         "gated delta state shape mismatch"
     );
 
@@ -129,7 +136,8 @@ pub fn recurrent_delta_step<B: GatedDeltaBackend>(
         decay.cast(DType::F32).into_primitive().tensor(),
         beta.cast(DType::F32).into_primitive().tensor(),
         state.cast(DType::F32).into_primitive().tensor(),
-        num_heads,
+        num_key_heads,
+        num_value_heads,
         key_head_dim,
         value_head_dim,
         epsilon,
@@ -276,7 +284,8 @@ impl<R: CubeRuntime, F: FloatElement, BT: BoolElement> GatedDeltaBackend
         decay: FloatTensor<Self>,
         beta: FloatTensor<Self>,
         state: FloatTensor<Self>,
-        _num_heads: usize,
+        num_key_heads: usize,
+        num_value_heads: usize,
         key_head_dim: usize,
         value_head_dim: usize,
         epsilon: f32,
@@ -318,6 +327,8 @@ impl<R: CubeRuntime, F: FloatElement, BT: BoolElement> GatedDeltaBackend
             beta.into_tensor_arg(),
             state.clone().into_tensor_arg(),
             output.clone().into_tensor_arg(),
+            num_key_heads,
+            num_value_heads,
             key_head_dim,
             value_head_dim,
             epsilon,
@@ -463,6 +474,8 @@ fn recurrent_delta_step_kernel(
     beta: &Tensor<f32>,
     state: &mut Tensor<f32>,
     output: &mut Tensor<f32>,
+    #[comptime] num_key_heads: usize,
+    #[comptime] num_value_heads: usize,
     #[comptime] key_head_dim: usize,
     #[comptime] value_head_dim: usize,
     epsilon: f32,
@@ -473,7 +486,10 @@ fn recurrent_delta_step_kernel(
     }
     let value_index = output_index % value_head_dim;
     let batch_head = output_index / value_head_dim;
-    let qk_offset = batch_head * key_head_dim;
+    let value_head = batch_head % num_value_heads;
+    let batch = batch_head / num_value_heads;
+    let key_head = value_head % num_key_heads;
+    let qk_offset = (batch * num_key_heads + key_head) * key_head_dim;
     let state_offset = batch_head * key_head_dim * value_head_dim;
 
     let mut query_square_sum = 0.0f32;
@@ -649,25 +665,33 @@ mod tests {
             &device,
         );
         let value = BurnTensor::<CpuBackend, 3>::from_data(
-            TensorData::new(vec![2.0f32, -1.0], [1, 1, 2]),
+            TensorData::new(vec![2.0f32, -1.0, 4.0, 3.0], [1, 2, 2]),
             &device,
         );
-        let decay = BurnTensor::<CpuBackend, 2>::zeros([1, 1], &device);
-        let beta =
-            BurnTensor::<CpuBackend, 2>::from_data(TensorData::new(vec![0.5f32], [1, 1]), &device);
-        let state = BurnTensor::<CpuBackend, 4>::zeros([1, 1, 2, 2], &device);
+        let decay = BurnTensor::<CpuBackend, 2>::zeros([1, 2], &device);
+        let beta = BurnTensor::<CpuBackend, 2>::from_data(
+            TensorData::new(vec![0.5f32, 0.25], [1, 2]),
+            &device,
+        );
+        let state = BurnTensor::<CpuBackend, 4>::zeros([1, 2, 2, 2], &device);
         let (output, state) = recurrent_delta_step(query, key, value, decay, beta, state, 1e-6);
 
-        let mut reference = super::super::GatedDeltaState::new(1, 2, 2);
+        let mut reference = super::super::GatedDeltaState::new(2, 2, 2);
         let expected = reference
-            .step(&[3.0, 4.0], &[0.0, 5.0], &[2.0, -1.0], &[0.0], &[0.5])
+            .step(
+                &[3.0, 4.0, 3.0, 4.0],
+                &[0.0, 5.0, 0.0, 5.0],
+                &[2.0, -1.0, 4.0, 3.0],
+                &[0.0, 0.0],
+                &[0.5, 0.25],
+            )
             .unwrap();
         output.into_data().assert_approx_eq::<f32>(
-            &TensorData::new(expected, [1, 1, 2]),
+            &TensorData::new(expected, [1, 2, 2]),
             Tolerance::absolute(1e-5),
         );
         state.into_data().assert_approx_eq::<f32>(
-            &TensorData::new(reference.values().to_vec(), [1, 1, 2, 2]),
+            &TensorData::new(reference.values().to_vec(), [1, 2, 2, 2]),
             Tolerance::absolute(1e-5),
         );
     }
@@ -785,25 +809,33 @@ mod cuda_tests {
             &device,
         );
         let value = BurnTensor::<CudaBackend, 3>::from_data(
-            TensorData::new(vec![2.0f32, -1.0], [1, 1, 2]),
+            TensorData::new(vec![2.0f32, -1.0, 4.0, 3.0], [1, 2, 2]),
             &device,
         );
-        let decay = BurnTensor::<CudaBackend, 2>::zeros([1, 1], &device);
-        let beta =
-            BurnTensor::<CudaBackend, 2>::from_data(TensorData::new(vec![0.5f32], [1, 1]), &device);
-        let state = BurnTensor::<CudaBackend, 4>::zeros([1, 1, 2, 2], &device);
+        let decay = BurnTensor::<CudaBackend, 2>::zeros([1, 2], &device);
+        let beta = BurnTensor::<CudaBackend, 2>::from_data(
+            TensorData::new(vec![0.5f32, 0.25], [1, 2]),
+            &device,
+        );
+        let state = BurnTensor::<CudaBackend, 4>::zeros([1, 2, 2, 2], &device);
         let (output, state) = recurrent_delta_step(query, key, value, decay, beta, state, 1e-6);
 
-        let mut reference = super::super::GatedDeltaState::new(1, 2, 2);
+        let mut reference = super::super::GatedDeltaState::new(2, 2, 2);
         let expected = reference
-            .step(&[3.0, 4.0], &[0.0, 5.0], &[2.0, -1.0], &[0.0], &[0.5])
+            .step(
+                &[3.0, 4.0, 3.0, 4.0],
+                &[0.0, 5.0, 0.0, 5.0],
+                &[2.0, -1.0, 4.0, 3.0],
+                &[0.0, 0.0],
+                &[0.5, 0.25],
+            )
             .unwrap();
         output.into_data().assert_approx_eq::<f32>(
-            &TensorData::new(expected, [1, 1, 2]),
+            &TensorData::new(expected, [1, 2, 2]),
             Tolerance::absolute(1e-5),
         );
         state.into_data().assert_approx_eq::<f32>(
-            &TensorData::new(reference.values().to_vec(), [1, 1, 2, 2]),
+            &TensorData::new(reference.values().to_vec(), [1, 2, 2, 2]),
             Tolerance::absolute(1e-5),
         );
     }

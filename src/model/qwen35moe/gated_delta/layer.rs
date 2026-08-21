@@ -194,9 +194,6 @@ impl<B: QuantizedMatmulBackend + GatedDeltaBackend> GatedDeltaNet<B> {
         let value = mixed
             .slice([0..batch_size, 2 * key_dim..self.conv_dim])
             .reshape([batch_size, self.num_value_heads, self.head_dim]);
-        let repeats = self.num_value_heads / self.num_key_heads;
-        let query = tile_key_heads(query, repeats);
-        let key = tile_key_heads(key, repeats);
         let (core, recurrent) = recurrent_delta_step(
             query,
             key,
@@ -313,13 +310,6 @@ impl<B: QuantizedMatmulBackend + GatedDeltaBackend> GatedDeltaNet<B> {
     }
 }
 
-fn tile_key_heads<B: burn::tensor::backend::Backend>(
-    input: Tensor<B, 3>,
-    repeats: usize,
-) -> Tensor<B, 3> {
-    input.repeat(&[1, repeats, 1])
-}
-
 fn recurrent_decay<B: burn::tensor::backend::Backend>(
     alpha: Tensor<B, 2>,
     time_step_bias: Tensor<B, 1>,
@@ -387,22 +377,6 @@ mod tests {
             .unwrap()[0];
 
         assert!((actual + 2.0 * 2.0_f32.ln()).abs() < 1e-5);
-    }
-
-    #[test]
-    fn tiles_key_heads_to_match_converted_value_head_order() {
-        let device = Default::default();
-        let input = Tensor::<CpuBackend, 3>::from_data(
-            TensorData::new(vec![10.0, 20.0], [1, 2, 1]),
-            &device,
-        );
-
-        let actual = tile_key_heads(input, 2)
-            .into_data()
-            .to_vec::<f32>()
-            .unwrap();
-
-        assert_eq!(actual, [10.0, 20.0, 10.0, 20.0]);
     }
 
     #[test]
